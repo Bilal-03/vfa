@@ -24,7 +24,13 @@ const FinTracker = (() => {
         'XOM','CVX','PFE','JNJ','MRK','ABBV','LLY','UNH','GS','MS','C','WFC',
         'KO','PEP','MCD','SBUX','NKE','HD','COST','BABA','NIO','COIN','PLTR',
         'RBLX','ABNB','SHOP','SPY','QQQ','BRK.B','BRK.A','PYPL','SQ','ZM','F','GM']);
-    const resolve = raw => { const s=raw.toUpperCase().trim(); if(s.includes('.'))return s; return US.has(s)?s:s+'.NS'; };
+    const resolve = raw => {
+        const s = raw.toUpperCase().trim();
+        if (s.includes('.')) return s;
+        if (/^[A-Z0-9]{2,10}-(USD|INR|EUR|GBP|JPY|USDT|BTC|ETH)$/.test(s)) return s;
+        if (/^[A-Z]{1,5}-[A-Z]$/.test(s)) return s;
+        return US.has(s) ? s : s + '.NS';
+    };
     const display = sym => sym.replace('.NS','').replace('.BO','');
 
     // ── Formatters ────────────────────────────────────────────────────────────

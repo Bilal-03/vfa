@@ -2,7 +2,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from modules.modules import Chatterbot, FDCalculatorBot, SipChatterbot
-from flask import Flask, render_template, request, jsonify, send_file
+from flask import Flask, render_template, request, jsonify, send_file, redirect
 import yfinance as yf
 import requests
 import re
@@ -345,7 +345,8 @@ _US_SYMBOLS = {
     'TGT','LOW','DIS','CMCSA','T','VZ','TMUS','GM','F','BA','LMT','RTX','GE',
     'HON','MMM','UBER','LYFT','ABNB','BKNG','COIN','HOOD','SCHW','CRM','NOW',
     'WDAY','ADBE','ORCL','INTU','ACM','AECOM','MTZ','PWR','SPY','QQQ','IWM',
-    'GLD','SLV','SPGI','MCO','ICE','CME','RACE','NIO','LI','XPEV','RIVN',
+    'VTI','VOO','DIA','GLD','SLV','USO','SPGI','MCO','ICE','CME','RACE','NIO',
+    'LI','XPEV','RIVN','BABA','JD','PDD','BIDU','BRK-B','BRK-A','BRK.B','BRK.A',
 }
 
 def resolve_ticker(query):
@@ -360,11 +361,15 @@ def resolve_ticker(query):
     if '.' in upper:
         return upper
 
-    # 3. Known US symbol — never append .NS
+    # 3. Hyphenated crypto/FX or US share-class ticker (e.g., BTC-USD, BRK-B)
+    if re.fullmatch(r'[A-Z0-9]{2,10}-(USD|INR|EUR|GBP|JPY|USDT|BTC|ETH)', upper) or re.fullmatch(r'[A-Z]{1,5}-[A-Z]', upper):
+        return upper
+
+    # 4. Known US symbol — never append .NS
     if upper in _US_SYMBOLS:
         return upper
 
-    # 4. Fuzzy match in known ticker map
+    # 5. Fuzzy match in known ticker map
     best_match_val = None
     best_match_len = 0
     for key, val in STOCK_TICKERS.items():
@@ -377,7 +382,7 @@ def resolve_ticker(query):
         if q in key:
             return val
 
-    # 5. Unknown symbol — mark for smart resolution in get_stock_full
+    # 6. Unknown symbol — mark for smart resolution in get_stock_full
     return f"__UNKNOWN__{upper}" 
 
 def _clean_ticker(ticker):
@@ -404,29 +409,28 @@ def get_stock_full(symbol_or_query):
     symbol = ticker_symbol.replace('.NS', '').replace('.BO', '')
     result = {"symbol": symbol, "ticker": ticker_symbol}
 
-    # ── Step 1: Get today's quote ─────────────────────────────────────────────
-    # Primary: Twelve Data API (no IP-based throttling)
+    # ── Step 1: Get today's quote via shared cached provider waterfall ────────
+    # Reuses Finnhub / Twelve Data (with _td_symbol) / Yahoo chart v8 / history.
+    import stock_service as _ss
     _got_quote = False
-    if _TWELVE_DATA_KEY:
-        try:
-            url = (f"https://api.twelvedata.com/quote"
-                   f"?symbol={ticker_symbol}&apikey={_TWELVE_DATA_KEY}")
-            r = requests.get(url, timeout=8)
-            d = r.json()
-            if "code" not in d and d.get("status") != "error" and d.get("close"):
-                result['current']    = float(d.get('close', 0))
-                result['open']       = float(d.get('open', 0))
-                result['day_high']   = float(d.get('high', 0))
-                result['day_low']    = float(d.get('low', 0))
-                result['prev_close'] = float(d.get('previous_close', 0))
-                result['change']     = result['current'] - result['prev_close']
-                result['change_pct'] = (result['change'] / result['prev_close'] * 100) if result['prev_close'] else 0
-                _got_quote = True
-        except Exception:
-            pass
+    try:
+        q = _ss.get_quote(ticker_symbol)
+        if q and not q.get('error') and (q.get('current') or 0) > 0:
+            result['current']    = float(q['current'])
+            result['open']       = float(q['open']) if q.get('open') is not None else result['current']
+            result['day_high']   = float(q['high']) if q.get('high') is not None else result['current']
+            result['day_low']    = float(q['low']) if q.get('low') is not None else result['current']
+            result['prev_close'] = float(q['prev_close']) if q.get('prev_close') is not None else result['open']
+            result['change']     = float(q['change']) if q.get('change') is not None else result['current'] - result['prev_close']
+            result['change_pct'] = float(q['change_pct']) if q.get('change_pct') is not None else (
+                (result['change'] / result['prev_close'] * 100) if result['prev_close'] else 0
+            )
+            _got_quote = True
+    except Exception:
+        pass
 
     # Secondary: NSE direct API (only if not on Render / SKIP_NSE not set)
-    if not _got_quote and not _SKIP_NSE:
+    if not _got_quote and not _SKIP_NSE and ticker_symbol.endswith(('.NS', '.BO')):
         try:
             headers = {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -452,26 +456,22 @@ def get_stock_full(symbol_or_query):
         except Exception:
             pass
 
-    # Fallback: yfinance history (only if both above failed)
     if not _got_quote:
-        try:
-            clean_ticker = _clean_ticker(ticker_symbol)
-            yf_data = yf.Ticker(clean_ticker).history(period='2d')
-            if not yf_data.empty:
-                result['current']    = float(yf_data['Close'].iloc[-1])
-                result['open']       = float(yf_data['Open'].iloc[-1])
-                result['day_high']   = float(yf_data['High'].iloc[-1])
-                result['day_low']    = float(yf_data['Low'].iloc[-1])
-                result['prev_close'] = float(yf_data['Close'].iloc[-2]) if len(yf_data) > 1 else result.get('open', 0)
-                result['change']     = result['current'] - result['prev_close']
-                result['change_pct'] = (result['change'] / result['prev_close'] * 100) if result['prev_close'] else 0
-        except Exception as e2:
-            result['error_today'] = str(e2)
+        result['error_today'] = 'No quote data available'
 
-    # ── Step 2: Weekly range (shared history call) ────────────────────────────
+    # ── Step 2: Weekly range (reuse cached daily history when available) ──────
     try:
+        from market_cache import enabled as _cache_on
         clean_ticker = _clean_ticker(ticker_symbol)
-        w = yf.Ticker(clean_ticker).history(period='5d')
+        if _cache_on():
+            import insights_service as _ins
+            frame, _ = _ins.history(clean_ticker)
+            w = frame.tail(5).copy()
+            if 'RawClose' in w:
+                w['Close'] = w['RawClose']
+            w = w.dropna(subset=['Close'])
+        else:
+            w = yf.Ticker(clean_ticker).history(period='5d')
         if not w.empty:
             result['week_open']   = float(w['Open'].iloc[0])
             result['week_close']  = float(w['Close'].iloc[-1])
@@ -532,7 +532,7 @@ def get_stock_endpoint():
 
 @app.route("/classic")
 def classic():
-    return render_template('chat.html')
+    return redirect("/")
 
 
 @app.route("/chat", methods=["POST"])
@@ -679,6 +679,9 @@ def news():
     from email.utils import parsedate_to_datetime
     from datetime import datetime, timezone, timedelta
     from concurrent.futures import ThreadPoolExecutor, as_completed
+    cached_news = getattr(news, '_cache', None)
+    if cached_news and (_time.time() - cached_news['ts']) < 600 and cached_news['data']:
+        return jsonify(cached_news['data'])
     FEEDS = [
         ("https://economictimes.indiatimes.com/markets/stocks/rss.cms", "Economic Times", "#f97316"),
         ("https://economictimes.indiatimes.com/markets/rss.cms", "Economic Times", "#f97316"),
@@ -689,18 +692,19 @@ def news():
         ("https://www.business-standard.com/rss/markets-106.rss", "Business Standard", "#8b5cf6"),
         ("https://www.financialexpress.com/market/feed/", "Financial Express", "#10b981"),
         ("https://feeds.feedburner.com/ndtvprofit-latest", "NDTV Profit", "#f59e0b"),
-        ("https://feeds.reuters.com/reuters/INbusinessNews", "Reuters", "#dc2626"),
     ]
     REJECT = ["ramadan","eid","bollywood","cricket","ipl","movie","weather","horoscope","celebrity","fashion","covid","vaccine","election"]
     FINANCE = ["stock","share","market","nifty","sensex","bse","nse","rupee","rbi","sebi","ipo","fund","equity","invest","earning","profit","revenue","quarter","budget","economy","gdp","inflation","rate","bank","crore","lakh","billion","dividend","gold","silver","crude","forex"]
-    hdrs = {"User-Agent": "Mozilla/5.0", "Accept": "application/xml"}
+    hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "Accept": "application/xml, text/xml, */*"}
     cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
     seen, all_articles = set(), []
     def fetch_feed(url, src, color):
         res = []
         try:
-            r = requests.get(url, headers=hdrs, timeout=7)
-            if r.status_code != 200: return res
+            r = requests.get(url, headers=hdrs, timeout=9)
+            if r.status_code != 200:
+                print(f"  ⚠ RSS {src} HTTP {r.status_code}: {url}")
+                return res
             root = ET.fromstring(r.content)
             ch = root.find("channel")
             items = ch.findall("item") if ch is not None else root.findall("item")
@@ -721,12 +725,16 @@ def news():
                     guid = item.findtext("guid","").strip()
                     if guid.startswith("http"): link = guid
                 res.append({"title": title, "source": src, "color": color, "link": link, "published": pub_str, "pub_dt": pub_dt})
-        except Exception: pass
+        except Exception as exc:
+            print(f"  ⚠ RSS {src} failed: {type(exc).__name__}: {url}")
         return res
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        for f in as_completed({ex.submit(fetch_feed, u, n, c): None for u,n,c in FEEDS}, timeout=12):
-            try: all_articles.extend(f.result())
-            except Exception: pass
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        try:
+            for f in as_completed({ex.submit(fetch_feed, u, n, c): None for u,n,c in FEEDS}, timeout=16):
+                try: all_articles.extend(f.result())
+                except Exception: pass
+        except TimeoutError:
+            pass
     unique = []
     for a in all_articles:
         k = a["title"].lower()[:60]
@@ -734,14 +742,28 @@ def news():
             seen.add(k); unique.append(a)
     unique.sort(key=lambda x: x["pub_dt"] if x["pub_dt"] else datetime.min.replace(tzinfo=timezone.utc), reverse=True)
     for a in unique: a.pop("pub_dt", None)
-    return jsonify(unique[:50])
+    payload = unique[:50]
+    if payload:
+        news._cache = {'ts': _time.time(), 'data': payload}
+        return jsonify(payload)
+    if cached_news and cached_news.get('data'):
+        return jsonify(cached_news['data'])
+    return jsonify([])
 
 @app.route("/mf_list")
 def mf_list():
-    import time
+    import time, threading
+    from pathlib import Path
+    cache_path = Path(app.instance_path) / "mf_list_cache.json"
     cache = getattr(mf_list, '_cache', None)
-    if cache and (time.time() - cache['ts']) < 21600:
-        return jsonify(cache['data'])
+    if not cache and cache_path.exists():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding='utf-8'))
+            if loaded.get('data', {}).get('funds'):
+                cache = loaded
+                mf_list._cache = cache
+        except Exception:
+            pass
     CATS = [
         ("Liquid","Liquid"),("Overnight","Overnight"),("Ultra Short","Ultra Short Duration"),
         ("Low Duration","Low Duration"),("Short Duration","Short Duration"),("Short Term","Short Duration"),
@@ -766,8 +788,8 @@ def mf_list():
         for kw, c in CATS:
             if kw.upper() in n: return c
         return "Other"
-    try:
-        r = requests.get("https://api.mfapi.in/mf", timeout=15)
+    def refresh_funds():
+        r = requests.get("https://api.mfapi.in/mf", timeout=20)
         r.raise_for_status()
         funds = []
         for f in r.json():
@@ -777,8 +799,31 @@ def mf_list():
             if any(x in nu for x in ["IDCW","DIVIDEND","BONUS","PAYOUT","REINVEST","ANNUAL","MONTHLY","QUARTERLY","WEEKLY"]): continue
             funds.append({"code": f.get("schemeCode"), "name": name, "cat": cat(name)})
         result = {"funds": funds, "total": len(funds)}
-        mf_list._cache = {"ts": time.time(), "data": result}
-        return jsonify(result)
+        entry = {"ts": time.time(), "data": result}
+        mf_list._cache = entry
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps(entry), encoding='utf-8')
+        except Exception:
+            pass
+        return result
+    if cache and (time.time() - cache['ts']) < 21600:
+        return jsonify(cache['data'])
+    if cache and cache.get('data', {}).get('funds'):
+        # Serve stale fund database immediately and refresh in background.
+        if not getattr(mf_list, '_refreshing', False):
+            mf_list._refreshing = True
+            def bg():
+                try:
+                    refresh_funds()
+                except Exception:
+                    pass
+                finally:
+                    mf_list._refreshing = False
+            threading.Thread(target=bg, daemon=True).start()
+        return jsonify(cache['data'])
+    try:
+        return jsonify(refresh_funds())
     except Exception as e:
         if cache: return jsonify(cache['data'])
         return jsonify({"error": str(e)}), 500

@@ -97,6 +97,8 @@ const StockDashboard = (() => {
     function resolveSymbol(raw) {
         let s = raw.toUpperCase().trim();
         if (s.includes('.')) return s;
+        if (/^[A-Z0-9]{2,10}-(USD|INR|EUR|GBP|JPY|USDT|BTC|ETH)$/.test(s)) return s;
+        if (/^[A-Z]{1,5}-[A-Z]$/.test(s)) return s;
         if (_US_TICKERS.has(s)) return s;
         return s + '.NS';
     }
@@ -142,8 +144,8 @@ const StockDashboard = (() => {
             ? window.renderStockSquircle(_symbol, profile.name, '54px', '14px')
             : (function() {
                 const s = (_symbol || '').toUpperCase().trim();
-                const isUS = ['AAPL','MSFT','GOOGL','GOOG','AMZN','META','TSLA','NVDA','NFLX','AMD','INTC','JPM','BAC','V','MA','WMT','DIS'].includes(s);
-                const parqetSym = s.endsWith('.NS') ? s : (isUS ? s : s + '.NS');
+                const isUS = _US_TICKERS.has(s) || /^[A-Z0-9]{2,10}-(USD|INR|EUR|GBP|JPY|USDT|BTC|ETH)$/.test(s) || /^[A-Z]{1,5}-[A-Z]$/.test(s);
+                const parqetSym = s.endsWith('.NS') ? s : (s.endsWith('.BO') ? s.replace('.BO', '.NS') : (isUS ? s : s + '.NS'));
                 const src = profile.logo || `https://assets.parqet.com/logos/symbol/${parqetSym}`;
                 const dom = profile.logo_domain || '';
                 const gFavicon = dom ? `https://www.google.com/s2/favicons?domain=${dom}&sz=128` : '';
@@ -281,12 +283,16 @@ const StockDashboard = (() => {
 
     function qualityNote(meta) {
         if (!meta) return '';
-        const reasons = {permission_denied:'Provider access is unavailable for this data',rate_limited:'Provider request limit reached',timeout:'Provider timed out',missing_coverage:'Provider has not supplied this field',provider_unavailable:'Provider temporarily unavailable',incomplete_52_week_coverage:'A complete 52-week price history is unavailable',history_too_old:'Price history is more than seven days old',incomplete_volume_history:'20 complete volume sessions are unavailable',benchmark_unavailable:'Benchmark history unavailable',insufficient_aligned_history:'At least 120 aligned daily returns are required',zero_benchmark_variance:'Benchmark prices have insufficient variation'};
+        const reasons = {permission_denied:'Provider access is unavailable for this data',plan_restricted:'This endpoint requires a higher provider plan',rate_limited:'Provider request limit reached',timeout:'Provider timed out',missing_coverage:'Provider has not supplied this field',provider_unavailable:'Provider temporarily unavailable',incomplete_52_week_coverage:'A complete 52-week price history is unavailable',history_too_old:'Price history is more than seven days old',statement_too_old:'Financial statement data is too old',incomplete_volume_history:'20 complete volume sessions are unavailable',benchmark_unavailable:'Benchmark history unavailable',insufficient_aligned_history:'At least 120 aligned daily returns are required',zero_benchmark_variance:'Benchmark prices have insufficient variation'};
         const parts = [];
         if (meta.freshness === 'unavailable') parts.push(reasons[meta.reason] || 'Data unavailable');
         else {
             if (meta.freshness === 'stale' || meta.reason) parts.push('Last available value');
-            parts.push(meta.observation_date ? 'Observed '+meta.observation_date : 'Observation date not supplied');
+            if (meta.observation_date) {
+                parts.push((meta.observation_kind === 'financial_statement' ? 'Fiscal period ending ' : 'Observed ') + meta.observation_date);
+            } else {
+                parts.push('Observation date not supplied');
+            }
         }
         if (meta.source) parts.push(meta.source);
         if (meta.fetched_at) parts.push('Retrieved '+new Date(meta.fetched_at).toLocaleString());
