@@ -106,3 +106,22 @@ def test_metrics_skip_nonfinite_primary_values(monkeypatch):
     assert metrics['pe_ratio'] == 20.1234
     assert metrics['market_cap'] is None
     assert stock_service._safe(float('inf')) is None
+
+
+def test_classic_redirects_and_hyphenated_symbols_stay_intact():
+    from app import resolve_ticker
+    resp = app.test_client().get('/classic')
+    assert resp.status_code == 302
+    assert resp.headers['Location'].endswith('/')
+    assert resolve_ticker('BTC-USD') == 'BTC-USD'
+    assert resolve_ticker('BRK-B') == 'BRK-B'
+    assert resolve_ticker('SPY') == 'SPY'
+
+
+def test_skip_nse_does_not_open_nse_session(monkeypatch):
+    import market_data
+    monkeypatch.setattr(market_data, '_SKIP_NSE', True)
+    monkeypatch.setattr(market_data, '_nse_session', lambda: pytest.fail('Must not open NSE session when SKIP_NSE=true'))
+    monkeypatch.setattr(market_data, '_yahoo_index', lambda sym, name: {'name': name, 'value': 100.0, 'change': 1.0, 'pct': 1.0})
+    out = market_data.get_market_indices()
+    assert len(out['indices']) == 7

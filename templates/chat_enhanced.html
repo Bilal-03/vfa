@@ -1215,7 +1215,7 @@ document.addEventListener('DOMContentLoaded', function(){
                 </div>
                 <div>
                     <div class="fp-title">Finance Glossary</div>
-                    <div class="fp-subtitle">100+ terms explained simply for beginners</div>
+                    <div class="fp-subtitle"><span id="glossaryCount">76</span> terms explained simply for beginners</div>
                 </div>
             </div>
         </div>
@@ -1357,16 +1357,17 @@ document.addEventListener('DOMContentLoaded', function(){
     <div class="form-group">
         <label>Search Stock Name or Ticker</label>
         <div class="search-wrapper">
-            <input type="text" class="form-control" id="stockName"
-                   placeholder="Type to search (e.g. Reliance, Tata, HDFC)..."
-                   autocomplete="off">
+            <div style="display:flex;gap:8px;align-items:stretch;">
+                <input type="text" class="form-control" id="stockName" style="flex:1;"
+                       placeholder="Type to search (e.g. Reliance, TCS, AAPL, SPY, BTC-USD)..."
+                       autocomplete="off">
+                <button class="btn btn-primary" type="button" onclick="submitStockForm()" style="white-space:nowrap;flex-shrink:0;">
+                    <i class="fas fa-search"></i> Get Stock Info
+                </button>
+            </div>
             <div id="customStockDropdown" class="custom-dropdown"></div>
         </div>
     </div>
-
-    <button class="btn btn-primary btn-block" onclick="submitStockForm()">
-        <i class="fas fa-search"></i> Get Stock Info
-    </button>
 </div>
 
         <!-- EMI Form -->
@@ -1730,10 +1731,33 @@ let stockData   = {};
 fetch("{{ url_for('static', filename='stock_logos.json') }}")
     .then(r=>r.json()).then(d=>{stockData=d;}).catch(()=>{});
 
+window.isUSOrCryptoSymbol = function(symbol) {
+    const s = (symbol || '').toUpperCase().trim();
+    const cleanKey = s.replace('.NS','').replace('.BO','');
+    if (s.endsWith('.NS') || s.endsWith('.BO')) return false;
+    if (/^[A-Z0-9]{2,10}-(USD|INR|EUR|GBP|JPY|USDT|BTC|ETH)$/.test(cleanKey)) return true;
+    if (/^[A-Z]{1,5}-[A-Z]$/.test(cleanKey)) return true;
+    const US_SET = new Set([
+        'AAPL','MSFT','GOOGL','GOOG','AMZN','META','TSLA','NVDA','NFLX','AMD',
+        'INTC','QCOM','AVGO','TXN','MU','AMAT','LRCX','KLAC','JPM','BAC','WFC',
+        'GS','MS','C','BLK','V','MA','PYPL','SQ','JNJ','PFE','MRK','ABBV','LLY',
+        'BMY','AMGN','GILD','UNH','XOM','CVX','COP','EOG','SLB','WMT','HD','COST',
+        'TGT','LOW','DIS','CMCSA','T','VZ','TMUS','GM','F','BA','LMT','RTX','GE',
+        'HON','MMM','UBER','LYFT','SNAP','ABNB','BKNG','COIN','HOOD','SCHW','CRM',
+        'NOW','WDAY','ADBE','ORCL','INTU','DOCU','PLTR','RBLX','DASH','SPOT','ZM',
+        'SHOP','NKE','LULU','SBUX','MCD','KO','PEP','YUM','CMG','ETSY','EBAY',
+        'SPY','QQQ','IWM','VTI','VOO','DIA','GLD','SLV','USO','BABA','JD','PDD',
+        'NIO','XPEV','LI','BIDU','RIVN','LCID','AMC','GME','NOK','BRK.B','BRK.A',
+        'BRK-B','BRK-A','SPGI','MCO','ICE','CME','RACE','AXP','COF','USB','PNC',
+        'BIIB','MRNA','TJX',
+    ]);
+    return US_SET.has(cleanKey);
+};
+
 window.renderStockSquircle = function(symbol, name, sz='32px', r='8px') {
     const s = (symbol || '').toUpperCase().trim();
     const cleanKey = s.replace('.NS','').replace('.BO','');
-    const isUS = ['AAPL','MSFT','GOOGL','GOOG','AMZN','META','TSLA','NVDA','NFLX','AMD','INTC','JPM','BAC','V','MA','WMT','DIS'].includes(cleanKey);
+    const isUS = window.isUSOrCryptoSymbol(s);
     const parqetSym = s.endsWith('.NS') ? s : (s.endsWith('.BO') ? s.replace('.BO', '.NS') : (isUS ? cleanKey : cleanKey + '.NS'));
 
     // Check if we have a direct logo in stockData
@@ -2059,8 +2083,9 @@ function submitStockForm(){
         'SPY','QQQ','VTI','IWM','GLD','SLV','USO','BABA','JD','NIO','BIDU',
     ]);
     let symbol = nm.toUpperCase().trim();
-    if (!symbol.includes('.')) {
-        // Only append .NS if it's NOT a known US ticker
+    const isPairOrClass = /^[A-Z0-9]{2,10}-(USD|INR|EUR|GBP|JPY|USDT|BTC|ETH)$/.test(symbol) || /^[A-Z]{1,5}-[A-Z]$/.test(symbol);
+    if (!symbol.includes('.') && !isPairOrClass) {
+        // Only append .NS if it's NOT a known US ticker/ETF or hyphenated crypto/class ticker
         if (!US_TICKERS.has(symbol)) {
             symbol = symbol + '.NS';
         }
@@ -2644,14 +2669,18 @@ $(document).ready(function(){
         const val = $(this).val().trim();
         if(!val){ $dropdown.hide(); return; }
 
-        const scored = STOCK_MASTER_LIST.map(s => {
-            const score = Math.max(
-                fuzzyScore(s.v, val),
-                fuzzyScore(s.l, val),
-                s.i ? fuzzyScore(s.i, val) * 0.3 : 0
-            );
+        const valUp = val.toUpperCase();
+        const strongScored = STOCK_MASTER_LIST.map(s => {
+            const vScore = fuzzyScore(s.v, val);
+            const lScore = fuzzyScore(s.l, val);
+            const score = Math.max(vScore >= 70 ? vScore : 0, lScore >= 70 ? lScore : 0);
             return { s, score };
-        }).filter(x => x.score > 0).sort((a,b) => b.score - a.score).slice(0, 15);
+        }).filter(x => x.score > 0).sort((a,b) => b.score - a.score).slice(0, 12);
+
+        const scored = strongScored.length > 0 || val.length < 4 ? strongScored : STOCK_MASTER_LIST.map(s => ({
+            s,
+            score: Math.max(fuzzyScore(s.v, val), fuzzyScore(s.l, val))
+        })).filter(x => x.score > 0).sort((a,b) => b.score - a.score).slice(0, 8);
 
         if(scored.length > 0){
             const html = scored.map(({s}) => {
@@ -2670,13 +2699,16 @@ $(document).ready(function(){
             }).join('');
             $dropdown.html(html).show();
         } else {
-            const logoHtml = window.renderStockSquircle ? window.renderStockSquircle(val.toUpperCase(), val.toUpperCase(), '28px', '7px') : '';
-            $dropdown.html(`<div class="dropdown-item" data-ticker="${val.toUpperCase()}" style="display:flex;align-items:center;gap:10px;padding:8px 12px;cursor:pointer;">
+            const directLabel = (window.isUSOrCryptoSymbol && window.isUSOrCryptoSymbol(valUp)) || valUp.includes('.')
+                ? `Search for "${valUp}"`
+                : `Search for "${valUp}.NS" on NSE`;
+            const logoHtml = window.renderStockSquircle ? window.renderStockSquircle(valUp, valUp, '28px', '7px') : '';
+            $dropdown.html(`<div class="dropdown-item" data-ticker="${valUp}" style="display:flex;align-items:center;gap:10px;padding:8px 12px;cursor:pointer;">
                 ${logoHtml}
                 <div style="flex:1;min-width:0;">
                     <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                        <span class="d-name" style="color:#64748b;font-style:italic;">Search for "${val.toUpperCase()}.NS" on NSE</span>
-                        <span class="d-code" style="font-size:11px;font-weight:700;color:#2563eb;background:#eff6ff;padding:2px 7px;border-radius:12px;">${val.toUpperCase()}</span>
+                        <span class="d-name" style="color:#64748b;font-style:italic;">${directLabel}</span>
+                        <span class="d-code" style="font-size:11px;font-weight:700;color:#2563eb;background:#eff6ff;padding:2px 7px;border-radius:12px;">${valUp}</span>
                     </div>
                 </div>
             </div>`).show();
@@ -2700,12 +2732,14 @@ $(document).ready(function(){
         }
     });
 
-    // ── 4. Enter key submits (single handler) ────────────────────────────────
+    // ── 4. Enter submits, Escape dismisses ───────────────────────────────────
     $input.on('keydown', function(e){
         if(e.which === 13){
             e.preventDefault();
             $dropdown.hide();
             submitStockForm();
+        } else if(e.which === 27){
+            $dropdown.hide();
         }
     });
 });
@@ -3070,7 +3104,7 @@ function mfSearchDebounce() {
 }
 
 function initMFPanel() {
-    if (mfFundsLoaded) { renderMFCats(); renderMFResults(); return; }
+    if (mfFundsLoaded) { renderMFCats(); runMFSearch(); return; }
     $('#mfContent').html('<div class="fp-loading"><i class="fas fa-spinner fa-spin"></i><span>Loading fund database…</span></div>');
     $.getJSON('/mf_list')
         .done(function(d) {
@@ -3078,7 +3112,7 @@ function initMFPanel() {
             mfAllFunds    = d.funds || [];
             mfFundsLoaded = true;
             renderMFCats();
-            renderMFResults();
+            runMFSearch();
         })
         .fail(function() { $('#mfContent').html('<div class="mf-error"><i class="fas fa-wifi"></i> Could not load fund list.</div>'); });
 }
@@ -3364,6 +3398,7 @@ let activeGlossCat = 'All';
 function initGlossary() {
     if (glossaryInited) return;
     glossaryInited = true;
+    $('#glossaryCount').text(GLOSSARY.length);
 
     // Build category filter pills
     const cats = ['All', ...new Set(GLOSSARY.map(g => g.c))];

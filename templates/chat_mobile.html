@@ -835,7 +835,8 @@ const US_TICKERS = new Set([
 
 function resolveSymbol(raw) {
     let s = raw.toUpperCase().trim();
-    if (!s.includes('.')) {
+    const isPairOrClass = /^[A-Z0-9]{2,10}-(USD|INR|EUR|GBP|JPY|USDT|BTC|ETH)$/.test(s) || /^[A-Z]{1,5}-[A-Z]$/.test(s);
+    if (!s.includes('.') && !isPairOrClass) {
         if (!US_TICKERS.has(s)) s = s + '.NS';
     }
     return s;

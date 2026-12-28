@@ -36,3 +36,5 @@ services:
         sync: false
       - key: TWELVE_DATA_KEY
         sync: false
+      - key: FINNHUB_API_KEY
+        sync: false

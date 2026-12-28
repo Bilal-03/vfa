@@ -16,9 +16,26 @@ from json_provider import finite_values
 log = logging.getLogger(__name__)
 _errors = ContextVar('market_provider_errors', default=None)
 BENCHMARKS = {'^NSEI', '^GSPC'}
-TTLS = {'profile': 7*86400, 'quote': 900, 'metrics': 86400,
-        'analyst': 86400, 'news': 900, 'yahoo_info': 86400,
-        'twelve_statistics': 86400, 'history': 900}
+TTLS = {
+    'profile': 7*86400, 'quote': 900, 'metrics': 86400,
+    'analyst': 86400, 'news': 900, 'yahoo_info': 86400,
+    'yahoo_chart': 900, 'yahoo_search': 7*86400,
+    'yahoo_statements': 86400, 'yahoo_recommendations': 86400,
+    'twelve_statistics': 86400, 'twelve_quote': 900,
+    'finnhub_quote': 900, 'finnhub_profile': 7*86400,
+    'finnhub_metrics': 86400, 'finnhub_recommendation': 86400,
+    'history': 900,
+}
+_INLINE_CATEGORIES = {
+    'history', 'yahoo_info', 'yahoo_chart', 'yahoo_search',
+    'yahoo_statements', 'yahoo_recommendations',
+    'twelve_statistics', 'twelve_quote',
+    'finnhub_quote', 'finnhub_profile', 'finnhub_metrics', 'finnhub_recommendation',
+}
+_KNOWN_ERRORS = {
+    'permission_denied', 'plan_restricted', 'rate_limited',
+    'timeout', 'missing_coverage', 'provider_unavailable',
+}
 
 
 def enabled():
@@ -28,6 +45,13 @@ def enabled():
 def reason(error):
     status = getattr(getattr(error, 'response', None), 'status_code', None)
     text = str(error).lower()
+    if any(s in text for s in (
+        'grow or venture', 'pro or ultra', 'exclusively with',
+        'available starting with', 'upgrade your api key',
+        'consider upgrading', 'available exclusively',
+        'not available on your plan', "don't have access to this resource",
+    )):
+        return 'plan_restricted'
     if status in (401, 403) or any(s in text for s in ('401', '403', 'unauthorized', 'forbidden', 'upgrade', 'invalid crumb')):
         return 'permission_denied'
     if status == 429 or any(s in text for s in ('429', 'too many requests', 'rate limit')):
@@ -42,7 +66,7 @@ def reason(error):
 def note_error(error):
     errors = _errors.get()
     if errors is not None:
-        errors.append(error if error in {'permission_denied', 'rate_limited', 'timeout', 'missing_coverage', 'provider_unavailable'} else reason(error))
+        errors.append(error if error in _KNOWN_ERRORS else reason(error))
 
 
 def usable(value):
@@ -182,15 +206,38 @@ class MarketCache:
                 for key_name in ('status', 'provider', 'message', '_source'):
                     if key_name in incoming and (updated or not row['payload']):
                         row['payload'][key_name] = incoming[key_name]
-                failure = next((f for f in failures if f == 'permission_denied'), None) or (failures[0] if failures else None)
+                failure = (
+                    next((f for f in failures if f == 'plan_restricted'), None)
+                    or next((f for f in failures if f == 'permission_denied'), None)
+                    or (failures[0] if failures else None)
+                )
                 if not updated and not failure:
                     failure = 'missing_coverage'
-                row['failures'] = row.get('failures', 0)+1 if failure else 0
-                wait = 86400 if failure == 'permission_denied' else min(3600, 300 * 2**min(row['failures']-1, 4)) if failure else incoming.get('_ttl', ttl)
+                # Composite categories that succeeded via fallback must not be locked out
+                # because one sub-provider was denied or restricted.
+                is_composite = category in {'profile', 'quote', 'metrics', 'analyst', 'news'}
+                if is_composite and updated and failure in {'permission_denied', 'plan_restricted'}:
+                    row['failures'] = 0
+                    wait = incoming.get('_ttl', ttl)
+                    effective_origin = None
+                else:
+                    row['failures'] = row.get('failures', 0)+1 if failure else 0
+                    if failure == 'plan_restricted':
+                        wait = 7 * 86400
+                        effective_origin = 'all'
+                    elif failure == 'permission_denied':
+                        wait = 86400
+                        effective_origin = self.origin
+                    elif failure:
+                        wait = min(3600, 300 * 2**min(row['failures']-1, 4))
+                        effective_origin = self.origin
+                    else:
+                        wait = incoming.get('_ttl', ttl)
+                        effective_origin = None
                 if category == 'quote':
                     wait = min(wait, ttl)
                 row['attempted_at'] = now
-                row.update(next_refresh=now+max(1, wait), accessed_at=now, last_error=failure, failure_origin=self.origin if failure else None)
+                row.update(next_refresh=now+max(1, wait), accessed_at=now, last_error=failure, failure_origin=effective_origin)
                 if not regressed and observed:
                     row['observation_date'] = observed
                 self.rows[key] = row
@@ -217,10 +264,12 @@ class MarketCache:
             if row.get('last_error') and expires <= now and meta.get('source') != 'FinAssist reference catalog':
                 meta['reason'] = row['last_error']
             if meta.get('calculation') and meta.get('observation_date'):
+                obs_kind = meta.get('observation_kind', 'daily_price')
+                max_age = 550 if obs_kind == 'financial_statement' else 7
                 age = (datetime.fromtimestamp(now, timezone.utc).date() - datetime.fromisoformat(meta['observation_date']).date()).days
-                if age > 7:
+                if age > max_age:
                     assign(data, path, None)
-                    meta.update(freshness='unavailable', reason='history_too_old')
+                    meta.update(freshness='unavailable', reason='statement_too_old' if obs_kind == 'financial_statement' else 'history_too_old')
             quality[path] = meta
         for path, meta in row.get('missing', {}).items():
             quality[path] = dict(source='Provider', **meta) if 'source' not in meta else dict(meta)
@@ -237,13 +286,13 @@ class MarketCache:
             data['error'] = row.get('last_error') or 'missing_coverage'
         return data
 
-    def get(self, symbol, category, loader, ttl=None):
-        ttl = ttl or TTLS[category]
+    def get(self, symbol, category, loader, ttl=None, propagate_errors=True):
+        ttl = ttl or TTLS.get(category, 900)
         key = symbol, category
         if not re.fullmatch(r'[A-Z0-9^][A-Z0-9&.^-]{0,24}', symbol):
             return {'error': 'Invalid symbol'}
         now = self.clock()
-        inline = _errors.get() is not None or category in {'history', 'yahoo_info', 'twelve_statistics', 'twelve_quote'}
+        inline = _errors.get() is not None or category in _INLINE_CATEGORIES
         with self.lock:
             row = self.rows.get(key)
             if self.store and (row is None or now-self.loaded_at.get(key, 0) >= 300):
@@ -256,10 +305,15 @@ class MarketCache:
                 if self.store and now-self.touched.get(key, 0) > 3600:
                     self.store.touch(symbol, category)
                     self.touched[key] = now
-                same_origin = not row.get('last_error') or row.get('failure_origin', self.origin) == self.origin
+                origin_val = row.get('failure_origin', self.origin)
+                same_origin = (
+                    not row.get('last_error')
+                    or row.get('last_error') == 'plan_restricted'
+                    or origin_val in {'all', self.origin}
+                )
                 if now < row['next_refresh'] and same_origin:
                     output = self._output(row, category)
-                    if row.get('last_error'):
+                    if propagate_errors and row.get('last_error'):
                         note_error(row['last_error'])
                     return output
                 if not inline:
@@ -286,7 +340,7 @@ class MarketCache:
                 self.pool.submit(run)
         try:
             result = future.result(timeout=25)
-            if result['data_quality'].get('last_error'):
+            if propagate_errors and result['data_quality'].get('last_error'):
                 note_error(result['data_quality']['last_error'])
             return deepcopy(result)
         except TimeoutError:
@@ -296,7 +350,7 @@ class MarketCache:
 cache = MarketCache(SupabaseStore())
 
 
-def cached(category, ttl=None):
+def cached(category, ttl=None, propagate_errors=True):
     def decorate(function):
         @wraps(function)
         def wrapped(symbol):
@@ -308,6 +362,6 @@ def cached(category, ttl=None):
                     from market_metrics import enrich
                     value = enrich(symbol, category, value)
                 return value
-            return cache.get(symbol, category, load, ttl)
+            return cache.get(symbol, category, load, ttl, propagate_errors=propagate_errors)
         return wrapped
     return decorate

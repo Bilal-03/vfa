@@ -196,3 +196,39 @@ def test_expired_computed_metric_is_not_used_as_current_analytics():
     cache=MarketCache(clock=lambda:now)
     result=cache._refresh('AAPL','metrics',lambda:{'beta':1.5,'_field_sources':{'beta':{'source':'Calculated','observation_date':'2026-10-01','calculation':'120 returns'}}},86400)
     assert result['beta'] is None and result['data_quality']['fields']['beta']['reason']=='history_too_old'
+
+
+def test_financial_statement_calculation_survives_seven_day_window():
+    from datetime import datetime, timezone
+    now = datetime(2026, 12, 28, tzinfo=timezone.utc).timestamp()
+    cache = MarketCache(clock=lambda: now)
+    result = cache._refresh('RELIANCE.NS', 'metrics', lambda: {
+        'roe': 0.0893,
+        '_field_sources': {
+            'roe': {
+                'source': 'Calculated from Yahoo financial statements',
+                'observation_date': '2026-03-31',
+                'observation_kind': 'financial_statement',
+                'calculation': 'Net income / equity',
+            }
+        }
+    }, 86400)
+    assert result['roe'] == pytest.approx(0.0893)
+    assert result['data_quality']['fields']['roe']['freshness'] == 'fresh'
+
+
+def test_non_propagating_subprovider_denial_does_not_poison_parent():
+    now = [1000.]
+    cache = MarketCache(clock=lambda: now[0], origin='render')
+
+    def load_metrics():
+        cache.get('RELIANCE.NS', 'twelve_statistics', lambda: {'error': '403 /statistics is available exclusively with pro or ultra plans'}, propagate_errors=False)
+        return {'market_cap': 1e12, 'roe': 0.09}
+
+    result = cache.get('RELIANCE.NS', 'metrics', load_metrics, ttl=3600)
+    assert result['market_cap'] == 1e12 and result['roe'] == 0.09
+    assert result['data_quality']['last_error'] is None
+    assert cache.rows['RELIANCE.NS', 'metrics']['next_refresh'] == now[0] + 3600
+    assert cache.rows['RELIANCE.NS', 'twelve_statistics']['last_error'] == 'plan_restricted'
+    assert cache.rows['RELIANCE.NS', 'twelve_statistics']['next_refresh'] == now[0] + 7 * 86400
+    assert cache.rows['RELIANCE.NS', 'twelve_statistics']['failure_origin'] == 'all'

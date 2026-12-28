@@ -96,8 +96,9 @@ def get_market_indices():
         'NIFTY SMALLCAP 250': 'NIFTY SMALLCAP 250',
     }
 
-    session = _nse_session()
-    nse_data = _fetch_nse_all_indices(session)
+    nse_data = [] if _SKIP_NSE else _fetch_nse_all_indices(_nse_session())
+    if _SKIP_NSE:
+        print("  ↩ SKIP_NSE=true — skipping NSE session and allIndices")
 
     result = []
     found_names = set()
@@ -134,14 +135,15 @@ def get_market_indices():
         'NIFTY BANK':         '^NSEBANK',
         'NIFTY IT':           '^CNXIT',
         'NIFTY AUTO':         '^CNXAUTO',
-        'NIFTY MIDCAP 100':   '^CNXMDCP100',
-        'NIFTY SMALLCAP 250': 'NIFTY_SMALLCAP_250.NS',
+        'NIFTY MIDCAP 100':   '^NSEMDCP50',
+        'NIFTY SMALLCAP 250': 'NIFTYSMLCAP250.NS',
     }
     for nse_name, display in WANT_NSE.items():
         if nse_name not in found_names:
             ticker = YAHOO_FALLBACK.get(nse_name)
             if ticker:
-                item = _yahoo_index(ticker, display)
+                label = 'NIFTY MIDCAP 50' if ticker == '^NSEMDCP50' else display
+                item = _yahoo_index(ticker, label)
                 if item:
                     result.append(item)
                     found_names.add(nse_name)

@@ -18,18 +18,41 @@ import os
 import requests
 from datetime import datetime, timezone
 import yfinance as yf
-from market_cache import cached, note_error
+from market_cache import cached, enabled as cache_enabled, note_error
 
 # ── Cache ──────────────────────────────────────────────────────────────────────
 _cache: dict = {}
 _cache_lock = threading.Lock()
+_td_rate_lock = threading.Lock()
+_td_call_times: list = []
+_TD_MAX_PER_MIN = 6  # Stay comfortably under Twelve Data's 8 credits/min free cap.
+
+
+def _td_key():
+    return os.environ.get("TWELVE_DATA_KEY", "").strip()
+
+
+def _td_allow_call():
+    now = time.time()
+    with _td_rate_lock:
+        _td_call_times[:] = [t for t in _td_call_times if now - t < 60]
+        if len(_td_call_times) >= _TD_MAX_PER_MIN:
+            note_error("rate_limited")
+            return False
+        _td_call_times.append(now)
+        return True
+
 
 def _get(key):
+    if cache_enabled():
+        return None
     with _cache_lock:
         e = _cache.get(key)
     return e["data"] if e and time.time() - e["ts"] < e["ttl"] else None
 
 def _set(key, data, ttl):
+    if cache_enabled():
+        return
     with _cache_lock:
         _cache[key] = {"ts": time.time(), "data": data, "ttl": ttl}
 
@@ -73,36 +96,44 @@ def _symbol_currency(symbol):
 _TWELVE_DATA_KEY = os.environ.get("TWELVE_DATA_KEY", "")
 
 
-def _twelve_data_quote(symbol):
+def _is_indian_symbol(symbol):
+    return symbol.endswith('.NS') or symbol.endswith('.BO')
+
+
+def _twelve_data_quote_raw(symbol):
     """
-    Fetch quote from Twelve Data API (free tier: 800 req/day, no IP blocking).
-    Converts yfinance symbol to Twelve Data format via _td_symbol() first.
-    Returns dict compatible with get_quote(), or None on any failure.
+    Fetch quote from Twelve Data API (free tier: 800 req/day, 8 credits/min).
+    Skipped for Indian (.NS/.BO) and crypto symbols because the free tier restricts NSE/BSE.
     """
-    if not _TWELVE_DATA_KEY:
+    api_key = _td_key()
+    if not api_key or _is_indian_symbol(symbol):
+        return None
+    if not _td_allow_call():
         return None
     try:
-        td_sym = _td_symbol(symbol)   # e.g. HDFCBANK.NS → HDFCBANK:NSE
+        td_sym = _td_symbol(symbol)
         url = (
             f"https://api.twelvedata.com/quote"
-            f"?symbol={td_sym}&apikey={_TWELVE_DATA_KEY}"
+            f"?symbol={td_sym}&apikey={api_key}"
         )
         r = requests.get(url, timeout=8)
+        d = {}
+        try:
+            d = r.json()
+        except Exception:
+            pass
         if r.status_code != 200:
-            note_error(str(r.status_code))
+            note_error(f"{r.status_code} {d.get('message', '')}".strip())
             return None
-        d = r.json()
-        # Error responses from Twelve Data have a "code" or "status":"error" field
         if "code" in d or ("status" in d and d.get("status") == "error"):
-            note_error(str(d.get("code", ""))+" "+str(d.get("message", "")))
+            note_error(f"{d.get('code', '')} {d.get('message', '')}".strip())
             return None
         cur  = _safe(d.get("close"))
         prev = _safe(d.get("previous_close"))
         if not cur or cur == 0:
-            return None   # Empty/zero response — fall through to yfinance
+            return None
         chg  = _safe((cur or 0) - (prev or 0))
         chgp = _safe(((chg / prev) * 100) if prev else 0)
-        # currency from response; fall back to symbol-suffix inference
         currency = d.get("currency") or _symbol_currency(symbol)
         return {
             "symbol":      symbol,
@@ -123,6 +154,13 @@ def _twelve_data_quote(symbol):
         note_error(e)
         print(f"  ⚠ Twelve Data quote failed for {symbol}: {type(e).__name__}")
         return None
+
+
+def _twelve_data_quote(symbol):
+    from market_providers import classify_symbol
+    if not _td_key() or classify_symbol(symbol) != "us":
+        return None
+    return _twelve_data_quote_cached(symbol)
 
 
 # ── Deduplicating yf.Ticker().info fetch ──────────────────────────────────────
@@ -159,10 +197,16 @@ def _get_ticker_data(symbol):
     try:
         t = yf.Ticker(symbol)
         info = t.info or {}
+        meaningful = {k: v for k, v in info.items() if k != "trailingPegRatio" and v is not None}
+        if not meaningful:
+            # Signature of Yahoo quoteSummary failing silently (401 Invalid Crumb / datacenter IP block).
+            note_error("permission_denied")
+            return {"info": {}, "error": "Yahoo quoteSummary unavailable (401/blocked)"}
         data = {"info": info, "_ticker": symbol}
         _set(cache_key, data, 120)
         return data
     except Exception as e:
+        note_error(e)
         return {"info": {}, "error": str(e)}
     finally:
         event.set()
@@ -235,21 +279,31 @@ KNOWN_DOMAINS = {
 
 US_KNOWN_TICKERS = {
     "AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "META", "TSLA", "NVDA", "NFLX", "AMD",
-    "INTC", "JPM", "BAC", "V", "MA", "WMT", "DIS", "UBER", "LYFT", "SNAP", "IBM",
-    "ORCL", "CRM", "ADBE", "NOW", "PYPL", "SQ", "COIN", "HOOD", "SHOP", "SPOT",
-    "ZM", "DOCU", "PLTR", "RBLX", "ABNB", "DASH", "RIVN", "LCID", "F", "GM",
-    "GE", "BA", "CAT", "XOM", "CVX", "PFE", "JNJ", "MRK", "ABBV", "LLY", "UNH",
-    "AMGN", "GILD", "MRNA", "GS", "MS", "C", "WFC", "AXP", "COF", "SCHW", "BLK",
-    "KO", "PEP", "MCD", "SBUX", "NKE", "LULU", "TGT", "HD", "LOW", "COST", "ETSY", "EBAY"
+    "INTC", "QCOM", "AVGO", "TXN", "MU", "AMAT", "LRCX", "KLAC", "JPM", "BAC",
+    "V", "MA", "WMT", "DIS", "UBER", "LYFT", "SNAP", "IBM", "ORCL", "CRM",
+    "ADBE", "NOW", "PYPL", "SQ", "COIN", "HOOD", "SHOP", "SPOT", "ZM", "DOCU",
+    "PLTR", "RBLX", "ABNB", "DASH", "RIVN", "LCID", "F", "GM", "GE", "BA",
+    "CAT", "MMM", "XOM", "CVX", "COP", "EOG", "SLB", "PFE", "JNJ", "MRK",
+    "ABBV", "LLY", "UNH", "BMY", "AMGN", "GILD", "BIIB", "MRNA", "GS", "MS",
+    "C", "WFC", "USB", "PNC", "AXP", "COF", "SCHW", "BLK", "SPGI", "MCO",
+    "ICE", "CME", "KO", "PEP", "MCD", "SBUX", "YUM", "CMG", "NKE", "LULU",
+    "TGT", "HD", "LOW", "COST", "TJX", "ETSY", "EBAY", "CMCSA", "T", "VZ",
+    "TMUS", "LMT", "RTX", "HON", "BKNG", "INTU", "WDAY", "BABA", "JD", "PDD",
+    "NIO", "XPEV", "LI", "BIDU", "RACE", "AMC", "GME", "BB", "NOK",
+    "SPY", "QQQ", "VTI", "VOO", "IWM", "DIA", "GLD", "SLV", "USO",
+    "BRK-B", "BRK-A", "BRK.B", "BRK.A",
 }
 
 def _get_logo(symbol, website=None):
+    from market_providers import classify_symbol
     clean = symbol.upper().strip()
     if clean.endswith(".BO"):
         parqet_sym = clean.replace(".BO", ".NS")
     elif clean.endswith(".NS"):
         parqet_sym = clean
-    elif clean in US_KNOWN_TICKERS:
+    elif classify_symbol(clean) == "crypto":
+        parqet_sym = clean
+    elif clean in US_KNOWN_TICKERS or classify_symbol(clean) == "us" and "-" in clean:
         parqet_sym = clean
     else:
         # Default Indian stock without suffix
@@ -265,20 +319,28 @@ def get_profile(symbol):
     c = _get(k)
     if c:
         return c
-    td   = _get_ticker_data(symbol)
-    info = td.get("info", {})
-    website = info.get("website", "")
-    logo    = info.get("logo_url", "") or _get_logo(symbol, website)
-    # CRITICAL: infer currency from symbol suffix when yf.info is sparse.
-    # Prevents US stocks (AAPL, MSFT) from showing ₹ instead of $.
-    currency         = info.get("currency") or _symbol_currency(symbol)
-    default_country  = "India" if currency == "INR" else "USA"
-    default_exchange = "NSE" if symbol.endswith(".NS") else ("BSE" if symbol.endswith(".BO") else "NASDAQ")
-
-    # Extract domain from website or KNOWN_DOMAINS for fallback logo chain in frontend
     from urllib.parse import urlparse
-    logo_domain = None
-    if website:
+    import market_providers as mp
+
+    fh = mp.finnhub_profile(symbol) if cache_enabled() and mp.classify_symbol(symbol) == "us" else {}
+    ys = mp.yahoo_search(symbol) if cache_enabled() else {}
+    yc = mp.yahoo_chart(symbol) if cache_enabled() else {}
+    td = _get_ticker_data(symbol)
+    info = td.get("info", {})
+
+    def pick_profile(field, *candidates):
+        for source_name, value in candidates:
+            if isinstance(value, str):
+                if value.strip() and value.strip().upper() not in {"N/A", "NONE", "UNKNOWN"}:
+                    return value.strip(), source_name
+            elif value is not None:
+                return value, source_name
+        return None, None
+
+    website, web_src = pick_profile("web_url", ("fh", fh.get("web_url")), ("info", info.get("website")))
+    website = website or ""
+    logo_domain = fh.get("logo_domain")
+    if not logo_domain and website:
         try:
             logo_domain = urlparse(website).netloc.replace("www.", "").strip("/")
         except Exception:
@@ -287,25 +349,86 @@ def get_profile(symbol):
         clean_key = symbol.upper().replace(".BO", "").replace(".NS", "")
         logo_domain = KNOWN_DOMAINS.get(clean_key) or KNOWN_DOMAINS.get(symbol.upper())
 
+    currency = fh.get("currency") or yc.get("currency") or info.get("currency") or _symbol_currency(symbol)
+    default_country = "India" if currency == "INR" else "USA"
+    default_exchange = "NSE" if symbol.endswith(".NS") else ("BSE" if symbol.endswith(".BO") else "NASDAQ")
+
+    name, name_src = pick_profile(
+        "name",
+        ("fh", fh.get("name")),
+        ("ys", ys.get("name")),
+        ("yc", yc.get("name")),
+        ("info", info.get("longName") or info.get("shortName")),
+    )
+    exchange, ex_src = pick_profile(
+        "exchange",
+        ("fh", fh.get("exchange")),
+        ("ys", ys.get("exchange")),
+        ("yc", yc.get("exchange")),
+        ("info", info.get("exchange")),
+    )
+    sector, sec_src = pick_profile(
+        "sector",
+        ("ys", ys.get("sector")),
+        ("info", info.get("sector")),
+        ("fh", fh.get("sector")),
+    )
+    industry, ind_src = pick_profile(
+        "industry",
+        ("ys", ys.get("industry")),
+        ("info", info.get("industry")),
+        ("fh", fh.get("industry")),
+    )
+    country, cty_src = pick_profile("country", ("fh", fh.get("country")), ("info", info.get("country")))
+    desc = (info.get("longBusinessSummary") or "")[:400] or None
+    employees = info.get("fullTimeEmployees")
+    mcap, mcap_src = pick_profile("market_cap", ("fh", fh.get("market_cap")), ("info", info.get("marketCap")))
+    logo = info.get("logo_url") or fh.get("logo") or _get_logo(symbol, website)
+
     data = {
         "symbol":      info.get("symbol", symbol),
-        "name":        info.get("longName") or info.get("shortName", symbol),
+        "name":        name or symbol,
         "logo":        logo,
         "logo_domain": logo_domain or "",
-        "exchange":    info.get("exchange", default_exchange),
-        "industry":    info.get("industry", "N/A"),
-        "sector":      info.get("sector", "N/A"),
-        "country":     info.get("country", default_country),
+        "exchange":    exchange or default_exchange,
+        "industry":    industry or "N/A",
+        "sector":      sector or "N/A",
+        "country":     country or default_country,
         "currency":    currency,
         "web_url":     website,
-        "description": (info.get("longBusinessSummary") or "")[:400],
-        "employees":   info.get("fullTimeEmployees"),
-        "market_cap":  info.get("marketCap"),
+        "description": desc or "",
+        "employees":   employees,
+        "market_cap":  mcap,
     }
-    profile_keys = {'name':'longName' if info.get('longName') else 'shortName','exchange':'exchange','industry':'industry','sector':'sector','country':'country','currency':'currency','web_url':'website','description':'longBusinessSummary','employees':'fullTimeEmployees','market_cap':'marketCap'}
-    info_quality = td.get('data_quality', {}).get('fields', {})
-    data['_field_sources'] = {field: info_quality['info.'+key] for field,key in profile_keys.items() if 'info.'+key in info_quality}
-    if "error" in td:
+    quality_map = {
+        "fh": fh.get("data_quality", {}).get("fields", {}),
+        "ys": ys.get("data_quality", {}).get("fields", {}),
+        "yc": yc.get("data_quality", {}).get("fields", {}),
+        "info": td.get("data_quality", {}).get("fields", {}),
+    }
+    field_sources = {}
+    info_key_map = {
+        "name": "longName" if info.get("longName") else "shortName",
+        "exchange": "exchange", "industry": "industry", "sector": "sector",
+        "country": "country", "web_url": "website", "description": "longBusinessSummary",
+        "employees": "fullTimeEmployees", "market_cap": "marketCap",
+    }
+    for field, src_key in (
+        ("name", name_src), ("exchange", ex_src), ("sector", sec_src),
+        ("industry", ind_src), ("country", cty_src), ("web_url", web_src),
+        ("market_cap", mcap_src),
+    ):
+        if src_key:
+            q_key = "info." + info_key_map[field] if src_key == "info" else field
+            meta = quality_map[src_key].get(q_key)
+            if meta:
+                field_sources[field] = meta
+    if desc and "info.longBusinessSummary" in quality_map["info"]:
+        field_sources["description"] = quality_map["info"]["info.longBusinessSummary"]
+    if employees and "info.fullTimeEmployees" in quality_map["info"]:
+        field_sources["employees"] = quality_map["info"]["info.fullTimeEmployees"]
+    data["_field_sources"] = field_sources
+    if "error" in td and not name and not sector and not industry:
         data["error"] = td["error"]
     _set(k, data, 86400)
     return data
@@ -313,33 +436,71 @@ def get_profile(symbol):
 
 def get_quote(symbol):
     """
-    Three-tier quote lookup; return unavailable if no usable price is found:
-
-    Tier 1 — Twelve Data API
-      Correct symbol format (HDFCBANK:NSE, AAPL), no IP blocking, 800 req/day free.
-      Will be used for most requests after the cache warms up.
-
-    Tier 2 — yfinance .info (shared cache, no extra HTTP call)
-      Works when market is open and .info has currentPrice/regularMarketPrice.
-      May return 0 on Indian stocks when market is closed — detected and skipped.
-
-    Tier 3 — yfinance .history(period='5d')
-      Uses the latest row with a finite positive close. Provider histories can
-      contain empty placeholder rows even when earlier sessions are usable.
+    Multi-tier quote lookup; return unavailable if no usable price is found:
+      1. Finnhub /quote (US equities/ETFs, 60 req/min free tier)
+      2. Twelve Data /quote (US fallback only; skipped for .NS/.BO)
+      3. Yahoo Finance /v8/finance/chart (crumb-free; works on Render for US, .NS/.BO, ETFs, crypto)
+      4. yfinance .info (best-effort local enrichment)
+      5. yfinance .history() (final fallback)
     """
     k = f"quote:{symbol}"
     c = _get(k)
     if c:
         return c
 
-    # ── Tier 1: Twelve Data ────────────────────────────────────────────────────
+    import market_providers as mp
+    is_us = mp.classify_symbol(symbol) == "us"
+
+    # ── Tier 1: Finnhub (US only, when FINNHUB_API_KEY is configured) ──────────
+    if cache_enabled() and is_us:
+        fh_q = mp.finnhub_quote(symbol)
+        if fh_q and (fh_q.get("current") or 0) > 0 and not fh_q.get("error"):
+            fh_q = dict(fh_q)
+            fh_fields = dict(fh_q.get("data_quality", {}).get("fields", {}))
+            # Finnhub /quote omits share volume; enrich from crumb-free Yahoo chart if available.
+            yc = mp.yahoo_chart(symbol)
+            if yc and yc.get("volume") is not None:
+                fh_q["volume"] = yc["volume"]
+                yc_vol = yc.get("data_quality", {}).get("fields", {}).get("volume")
+                if yc_vol:
+                    fh_fields["volume"] = yc_vol
+            fh_q["_field_sources"] = fh_fields
+            fh_q["_source"] = "Finnhub"
+            _set(k, fh_q, 120)
+            return fh_q
+
+    # ── Tier 2: Twelve Data (US fallback only; skipped for .NS/.BO) ────────────
     td_quote = _twelve_data_quote(symbol)
     if td_quote and (td_quote.get("current") or 0) > 0 and not td_quote.get("data_quality", {}).get("last_error"):
+        td_quote = dict(td_quote)
         td_quote['_field_sources'] = td_quote.get('data_quality', {}).get('fields', {})
         _set(k, td_quote, 120)
         return td_quote
 
-    # ── Tier 2: yfinance .info (from shared cache — no extra HTTP call) ───────
+    # ── Tier 3: Yahoo crumb-free chart v8 (works on Render & locally) ──────────
+    if cache_enabled():
+        yc = mp.yahoo_chart(symbol)
+        if yc and (yc.get("current") or 0) > 0 and not yc.get("error"):
+            data = {
+                "symbol":     symbol,
+                "current":    yc.get("current"),
+                "change":     yc.get("change"),
+                "change_pct": yc.get("change_pct"),
+                "high":       yc.get("high"),
+                "low":        yc.get("low"),
+                "open":       yc.get("open"),
+                "prev_close": yc.get("prev_close"),
+                "volume":     yc.get("volume"),
+                "avg_volume": None,
+                "currency":   yc.get("currency") or _symbol_currency(symbol),
+                "_source":    "Yahoo Finance chart",
+                "_observation_date": (yc.get("data_quality", {}).get("fields", {}).get("current") or {}).get("observation_date"),
+                "_field_sources": dict(yc.get("data_quality", {}).get("fields", {})),
+            }
+            _set(k, data, 120)
+            return data
+
+    # ── Tier 4: yfinance .info (from shared cache — no extra HTTP call) ───────
     try:
         td   = _get_ticker_data(symbol)
         info = td.get("info", {})
@@ -418,84 +579,88 @@ def get_quote(symbol):
         return td_quote
     return {"error": f"No price data available for {symbol}"}
 
-def _twelve_data_statistics(symbol):
+def _twelve_data_statistics_raw(symbol):
     """
-    Fetch comprehensive fundamental statistics from Twelve Data API.
-    Covers: PE, P/B, EV/EBITDA, beta, 52W high/low, margins, ROE, ROA,
-    debt/equity, current ratio, dividend yield, market cap, cash flow.
-
-    Twelve Data returns ratio/margin fields as DECIMALS matching yfinance format:
-      profit_margin = 0.2430 (24.30%), ROE = 1.4593 (145.93%)
-    so they slot directly into the existing display logic.
-
-    Cached for 1 hour (same as get_metrics TTL) — no extra calls on re-render.
+    Fetch fundamental statistics from Twelve Data API (US fallback only).
+    Skips Indian (.NS/.BO) stocks because free tier returns HTTP 403 on NSE/BSE /statistics.
+    Reads all nested groups accurately: valuations_metrics, financials, stock_statistics,
+    stock_price_summary, and dividends_and_splits.
     """
-    if not _TWELVE_DATA_KEY:
+    api_key = _td_key()
+    if not api_key or _is_indian_symbol(symbol):
+        return {}
+    if not _td_allow_call():
         return {}
     cache_key = f"td_stats:{symbol}"
-    cached = _get(cache_key)
-    if cached:
-        return cached
+    cached_val = _get(cache_key)
+    if cached_val:
+        return cached_val
     try:
-        td_sym = _td_symbol(symbol)   # HDFCBANK.NS → HDFCBANK:NSE
+        td_sym = _td_symbol(symbol)
         url = (
             f"https://api.twelvedata.com/statistics"
-            f"?symbol={td_sym}&apikey={_TWELVE_DATA_KEY}"
+            f"?symbol={td_sym}&apikey={api_key}"
         )
         r = requests.get(url, timeout=12)
+        d = {}
+        try:
+            d = r.json()
+        except Exception:
+            pass
         if r.status_code != 200:
-            note_error(str(r.status_code))
+            note_error(f"{r.status_code} {d.get('message', '')}".strip())
             return {}
-        d = r.json()
         if "code" in d or ("status" in d and d.get("status") == "error"):
-            note_error(str(d.get("code", ""))+" "+str(d.get("message", "")))
+            note_error(f"{d.get('code', '')} {d.get('message', '')}".strip())
             return {}
 
         stats = d.get("statistics", {})
         vm    = stats.get("valuations_metrics", {})
         ss    = stats.get("stock_statistics", {})
+        ps    = stats.get("stock_price_summary", {})
+        ds    = stats.get("dividends_and_splits", {})
         fi    = stats.get("financials", {})
         inc   = fi.get("income_statement", {})
         bal   = fi.get("balance_sheet", {})
         cf    = fi.get("cash_flow", {})
 
-        def sf(v):
-            try:
-                f = float(v)
-                return None if (f != f) else f
-            except:
-                return None
+        def sf(*vals):
+            for v in vals:
+                res = _safe(v, 6)
+                if res is not None:
+                    return res
+            return None
 
         result = {
-            # Valuation — absolute numbers, use as-is
             "market_cap":        sf(vm.get("market_capitalization")),
             "pe_ratio":          sf(vm.get("trailing_pe")),
             "pe_forward":        sf(vm.get("forward_pe")),
             "price_to_book":     sf(vm.get("price_to_book_mrq")),
             "ev_ebitda":         sf(vm.get("enterprise_to_ebitda")),
-            # Per-share / ratio — safe to use as-is
-            "eps_ttm":           sf(inc.get("eps_diluted_ttm") or ss.get("diluted_eps_ttm")),
-            "beta":              sf(ss.get("beta")),
-            "week52_high":       sf(ss.get("52_week_high")),
-            "week52_low":        sf(ss.get("52_week_low")),
-            "current_ratio":     sf(bal.get("current_ratio_mrq") or ss.get("current_ratio_mrq")),
-            "debt_equity":       sf(bal.get("total_debt_to_equity_mrq") or ss.get("total_debt_to_equity_mrq")),
-            # Decimal ratios (TD returns same decimal format as yfinance: 0.25 = 25%)
-            "profit_margins":    sf(ss.get("profit_margin")),
-            "operating_margins": sf(ss.get("operating_margin_ttm")),
-            "roe":               sf(ss.get("return_on_equity_ttm")),
-            "roa":               sf(ss.get("return_on_assets_ttm")),
+            "eps_ttm":           sf(inc.get("diluted_eps_ttm"), inc.get("eps_diluted_ttm"), ss.get("diluted_eps_ttm")),
+            "beta":              sf(ps.get("beta"), ss.get("beta")),
+            "week52_high":       sf(ps.get("fifty_two_week_high"), ss.get("52_week_high")),
+            "week52_low":        sf(ps.get("fifty_two_week_low"), ss.get("52_week_low")),
+            "current_ratio":     sf(bal.get("current_ratio_mrq"), ss.get("current_ratio_mrq")),
+            "debt_equity":       sf(bal.get("total_debt_to_equity_mrq"), ss.get("total_debt_to_equity_mrq")),
+            "gross_margins":     sf(fi.get("gross_margin"), ss.get("gross_margin")),
+            "profit_margins":    sf(fi.get("profit_margin"), ss.get("profit_margin")),
+            "operating_margins": sf(fi.get("operating_margin"), ss.get("operating_margin_ttm")),
+            "roe":               sf(fi.get("return_on_equity_ttm"), ss.get("return_on_equity_ttm")),
+            "roa":               sf(fi.get("return_on_assets_ttm"), ss.get("return_on_assets_ttm")),
             "dividend_yield":    sf(
-                ss.get("forward_annual_dividend_yield")
-                or ss.get("trailing_annual_dividend_yield")
+                ds.get("forward_annual_dividend_yield"),
+                ds.get("trailing_annual_dividend_yield"),
+                ss.get("forward_annual_dividend_yield"),
+                ss.get("trailing_annual_dividend_yield"),
             ),
-            # Absolute cash/debt figures
-            "total_cash":        sf(bal.get("total_cash_mrq") or ss.get("total_cash_mrq")),
-            "total_debt":        sf(bal.get("total_debt_mrq") or ss.get("total_debt_mrq")),
+            "total_cash":        sf(bal.get("total_cash_mrq"), ss.get("total_cash_mrq")),
+            "total_debt":        sf(bal.get("total_debt_mrq"), ss.get("total_debt_mrq")),
             "free_cashflow":     sf(
-                cf.get("levered_free_cash_flow_ttm")
-                or ss.get("levered_free_cash_flow_ttm")
+                cf.get("levered_free_cash_flow_ttm"),
+                ss.get("levered_free_cash_flow_ttm"),
             ),
+            "_source": "Twelve Data",
         }
         _set(cache_key, result, 3600)
         return result
@@ -505,31 +670,43 @@ def _twelve_data_statistics(symbol):
         return {}
 
 
+def _twelve_data_statistics(symbol):
+    from market_providers import classify_symbol
+    if not _td_key() or classify_symbol(symbol) != "us":
+        return {}
+    return _twelve_data_statistics_cached(symbol)
+
+
 def get_metrics(symbol):
     """
-    Key fundamentals with three-source fallback so ANY available data is shown:
-
-      Source 1 — Twelve Data statistics (comprehensive, reliable, no IP throttle)
-        PE, P/B, beta, 52W high/low, margins, ROE/ROA, debt/equity, market cap, etc.
-
-      Source 2 — yfinance fast_info (lightweight, always available)
-        market_cap, year_high (52W high), year_low (52W low)
-
-      Source 3 — yfinance .info (from shared _get_ticker_data cache)
-        Fallback for any field not covered above.
-
-      Source 4 — Computed from balance_sheet + financials (for ROE only)
-        Most reliable for ROE — already shown to work.
+    Key fundamentals with non-poisoning free-source waterfall:
+      1. Finnhub stock/metric (US equities/ETFs, 60 req/min)
+      2. Twelve Data /statistics (US fallback only; skipped for .NS/.BO)
+      3. Yahoo fundamentals-timeseries (crumb-free; works on Render for Indian & US stocks)
+      4. Yahoo chart v8 (52W range & trailing 12M dividends)
+      5. yfinance fast_info (market_cap, 52W range)
+      6. yfinance .info (best-effort local enrichment)
+      7. Calculated ROE from yfinance balance_sheet + financials (fallback)
     """
     k = f"metrics:{symbol}"
     c = _get(k)
     if c:
         return c
     try:
-        # Source 1: Twelve Data statistics
-        tds  = _twelve_data_statistics(symbol)
+        import market_providers as mp
+        is_us = mp.classify_symbol(symbol) == "us"
 
-        # Source 2: yfinance fast_info (lightweight, no .info parsing needed)
+        fhm = mp.finnhub_metrics(symbol) if cache_enabled() and is_us else {}
+        tds = _twelve_data_statistics(symbol)
+        yc = mp.yahoo_chart(symbol) if cache_enabled() else {}
+        yst = mp.yahoo_statements(symbol) if cache_enabled() else {}
+
+        # Derive PE & P/B from statement EPS/BVPS + latest chart price (converting FX if needed)
+        cur_price = (yc or {}).get("current")
+        quote_ccy = (yc or {}).get("currency") or _symbol_currency(symbol)
+        stmt_val, stmt_val_sources = mp.compute_valuation_from_statements(yst, cur_price, quote_currency=quote_ccy)
+
+        # Lightweight fast_info (uses chart endpoint, works on Render)
         fi_data = {}
         try:
             fi = yf.Ticker(symbol).fast_info
@@ -541,21 +718,65 @@ def get_metrics(symbol):
         except Exception:
             pass
 
-        # Source 3: yfinance .info (shared cache — no extra HTTP call)
+        # Best-effort yfinance .info (shared cache — isolated from parent errors)
         td   = _get_ticker_data(symbol)
         info = td.get("info", {})
 
-        # Source 4: ROE computed from balance_sheet if not available above
-        roe = tds.get("roe") or _safe(info.get("returnOnEquity"), 6)
+        def first_src(*pairs):
+            for src_key, val in pairs:
+                r = val if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) else _safe(val, 6)
+                if r is not None:
+                    return r, src_key
+            return None, None
+
+        # Derive a fractional yield from explicit annual cash dividend and price.
+        annual_dividend = _safe(info.get("dividendRate"), 6)
+        dividend_price = _safe(info.get("currentPrice") or info.get("regularMarketPrice"), 6)
+        derived_yield = annual_dividend / dividend_price if annual_dividend is not None and dividend_price and dividend_price > 0 else None
+
+        field_specs = {
+            "pe_ratio":          [("fhm", fhm.get("pe_ratio")), ("tds", tds.get("pe_ratio")), ("info", info.get("trailingPE")), ("stmtv", stmt_val.get("pe_ratio"))],
+            "pe_forward":        [("fhm", fhm.get("pe_forward")), ("tds", tds.get("pe_forward")), ("info", info.get("forwardPE"))],
+            "eps_ttm":           [("fhm", fhm.get("eps_ttm")), ("tds", tds.get("eps_ttm")), ("info", info.get("trailingEps")), ("yst", yst.get("eps_ttm"))],
+            "eps_forward":       [("info", info.get("forwardEps"))],
+            "price_to_book":     [("fhm", fhm.get("price_to_book")), ("tds", tds.get("price_to_book")), ("info", info.get("priceToBook")), ("stmtv", stmt_val.get("price_to_book"))],
+            "ev_ebitda":         [("fhm", fhm.get("ev_ebitda")), ("tds", tds.get("ev_ebitda")), ("info", info.get("enterpriseToEbitda"))],
+            "gross_margins":     [("fhm", fhm.get("gross_margins")), ("tds", tds.get("gross_margins")), ("info", _safe(info.get("grossMargins"), 6)), ("yst", yst.get("gross_margins"))],
+            "profit_margins":    [("fhm", fhm.get("profit_margins")), ("tds", tds.get("profit_margins")), ("info", _safe(info.get("profitMargins"), 6)), ("yst", yst.get("profit_margins"))],
+            "operating_margins": [("fhm", fhm.get("operating_margins")), ("tds", tds.get("operating_margins")), ("info", _safe(info.get("operatingMargins"), 6)), ("yst", yst.get("operating_margins"))],
+            "roe":               [("fhm", fhm.get("roe")), ("tds", tds.get("roe")), ("info", _safe(info.get("returnOnEquity"), 6)), ("yst", yst.get("roe"))],
+            "roa":               [("fhm", fhm.get("roa")), ("tds", tds.get("roa")), ("info", _safe(info.get("returnOnAssets"), 6)), ("yst", yst.get("roa"))],
+            "beta":              [("fhm", fhm.get("beta")), ("tds", tds.get("beta")), ("info", info.get("beta"))],
+            "debt_equity":       [("fhm", fhm.get("debt_equity")), ("tds", tds.get("debt_equity")), ("info", info.get("debtToEquity")), ("yst", yst.get("debt_equity"))],
+            "current_ratio":     [("fhm", fhm.get("current_ratio")), ("tds", tds.get("current_ratio")), ("info", info.get("currentRatio")), ("yst", yst.get("current_ratio"))],
+            "quick_ratio":       [("fhm", fhm.get("quick_ratio")), ("info", info.get("quickRatio"))],
+            "dividend_yield":    [("fhm", fhm.get("dividend_yield")), ("info", derived_yield), ("info", _safe(info.get("trailingAnnualDividendYield"), 6)), ("tds", tds.get("dividend_yield")), ("yc", yc.get("dividend_yield"))],
+            "week52_high":       [("fhm", fhm.get("week52_high")), ("tds", tds.get("week52_high")), ("yc", yc.get("week52_high")), ("fi", fi_data.get("week52_high")), ("info", info.get("fiftyTwoWeekHigh"))],
+            "week52_low":        [("fhm", fhm.get("week52_low")), ("tds", tds.get("week52_low")), ("yc", yc.get("week52_low")), ("fi", fi_data.get("week52_low")), ("info", info.get("fiftyTwoWeekLow"))],
+            "market_cap":        [("fhm", fhm.get("market_cap")), ("tds", tds.get("market_cap")), ("fi", fi_data.get("market_cap")), ("info", info.get("marketCap"))],
+            "free_cashflow":     [("tds", tds.get("free_cashflow")), ("info", info.get("freeCashflow")), ("yst", yst.get("free_cashflow"))],
+            "total_cash":        [("tds", tds.get("total_cash")), ("info", info.get("totalCash")), ("yst", yst.get("total_cash"))],
+            "total_debt":        [("tds", tds.get("total_debt")), ("info", info.get("totalDebt")), ("yst", yst.get("total_debt"))],
+        }
+
+        data = {"symbol": symbol}
+        chosen = {}
+        for field, candidates in field_specs.items():
+            val, src_key = first_src(*candidates)
+            data[field] = val
+            if src_key:
+                chosen[field] = src_key
+
+        # Fallback ROE from yfinance balance_sheet + financials if still missing
         roe_period = None
-        if roe is None:
+        if data["roe"] is None:
             try:
                 t   = yf.Ticker(symbol)
                 bs  = t.balance_sheet
                 inc = t.financials
                 if bs is not None and not bs.empty and inc is not None and not inc.empty:
-                    eq_keys = [k for k in bs.index if "Stockholders" in k or "equity" in k.lower() or "Equity" in k]
-                    ni_keys = [k for k in inc.index if "Net Income" in k or "NetIncome" in k]
+                    eq_keys = [row_k for row_k in bs.index if "Stockholders" in row_k or "equity" in row_k.lower() or "Equity" in row_k]
+                    ni_keys = [row_k for row_k in inc.index if "Net Income" in row_k or "NetIncome" in row_k]
                     if eq_keys and ni_keys:
                         common = bs.columns.intersection(inc.columns)
                         if len(common):
@@ -563,67 +784,51 @@ def get_metrics(symbol):
                             equity = float(bs.loc[eq_keys[0], period])
                             net_income = float(inc.loc[ni_keys[0], period])
                             if math.isfinite(equity) and math.isfinite(net_income) and equity != 0:
-                                roe = round(net_income / equity, 4)
+                                data["roe"] = round(net_income / equity, 4)
                                 roe_period = str(period.date())
             except Exception:
                 pass
 
-        def first(*vals):
-            """Return the first non-None, non-NaN value from multiple sources."""
-            for v in vals:
-                r = v if isinstance(v, (int, float)) and math.isfinite(v) else _safe(v)
-                if r is not None:
-                    return r
-            return None
-
-        # Derive a fractional yield from explicit annual cash dividend and price.
-        # Yahoo's dividendYield field may use percentage points and is ambiguous.
-        annual_dividend = _safe(info.get("dividendRate"), 6)
-        dividend_price = _safe(info.get("currentPrice") or info.get("regularMarketPrice"), 6)
-        derived_yield = annual_dividend / dividend_price if annual_dividend is not None and dividend_price and dividend_price > 0 else None
-        data = {
-            "symbol":            symbol,
-            # PE / valuation
-            "pe_ratio":          first(tds.get("pe_ratio"),          info.get("trailingPE")),
-            "pe_forward":        first(tds.get("pe_forward"),         info.get("forwardPE")),
-            "eps_ttm":           first(tds.get("eps_ttm"),            info.get("trailingEps")),
-            "eps_forward":       _safe(info.get("forwardEps")),
-            "price_to_book":     first(tds.get("price_to_book"),      info.get("priceToBook")),
-            "ev_ebitda":         first(tds.get("ev_ebitda"),          info.get("enterpriseToEbitda")),
-            # Margins
-            "gross_margins":     _safe(info.get("grossMargins"), 6),     # not in TD stats
-            "profit_margins":    first(tds.get("profit_margins"),     info.get("profitMargins")),
-            "operating_margins": first(tds.get("operating_margins"),  info.get("operatingMargins")),
-            # Return metrics
-            "roe":               roe,
-            "roa":               first(tds.get("roa"),                info.get("returnOnAssets")),
-            # Risk / structure
-            "beta":              first(tds.get("beta"),               info.get("beta")),
-            "debt_equity":       first(tds.get("debt_equity"),        info.get("debtToEquity")),
-            "current_ratio":     first(tds.get("current_ratio"),      info.get("currentRatio")),
-            "quick_ratio":       _safe(info.get("quickRatio")),
-            # Income / dividends
-            "dividend_yield":    first(derived_yield, _safe(info.get("trailingAnnualDividendYield"), 6), tds.get("dividend_yield")),
-            # 52-week range: TD stats → fast_info → .info
-            "week52_high":       first(tds.get("week52_high"),        fi_data.get("week52_high"),  info.get("fiftyTwoWeekHigh")),
-            "week52_low":        first(tds.get("week52_low"),         fi_data.get("week52_low"),   info.get("fiftyTwoWeekLow")),
-            # Market cap: TD stats → fast_info → .info
-            "market_cap":        first(tds.get("market_cap"),         fi_data.get("market_cap"),   info.get("marketCap")),
-            # Cash flow
-            "free_cashflow":     first(tds.get("free_cashflow"),      info.get("freeCashflow")),
-            "total_cash":        first(tds.get("total_cash"),         info.get("totalCash")),
-            "total_debt":        first(tds.get("total_debt"),         info.get("totalDebt")),
+        metric_keys = {
+            'market_cap':'marketCap','pe_ratio':'trailingPE','pe_forward':'forwardPE',
+            'eps_ttm':'trailingEps','eps_forward':'forwardEps','price_to_book':'priceToBook',
+            'ev_ebitda':'enterpriseToEbitda','gross_margins':'grossMargins',
+            'profit_margins':'profitMargins','operating_margins':'operatingMargins',
+            'roe':'returnOnEquity','roa':'returnOnAssets','beta':'beta',
+            'debt_equity':'debtToEquity','current_ratio':'currentRatio','quick_ratio':'quickRatio',
+            'dividend_yield':'dividendRate' if derived_yield is not None else 'trailingAnnualDividendYield',
+            'free_cashflow':'freeCashflow','total_cash':'totalCash','total_debt':'totalDebt',
         }
-        data['_field_sources'] = {field: {'source': 'Twelve Data' if tds.get(field) is not None and tds.get(field) == value else 'Yahoo Finance'} for field, value in data.items() if field != 'symbol'}
-        metric_keys = {'market_cap':'marketCap','pe_ratio':'trailingPE','pe_forward':'forwardPE','eps_ttm':'trailingEps','eps_forward':'forwardEps','price_to_book':'priceToBook','ev_ebitda':'enterpriseToEbitda','gross_margins':'grossMargins','profit_margins':'profitMargins','operating_margins':'operatingMargins','roe':'returnOnEquity','roa':'returnOnAssets','beta':'beta','debt_equity':'debtToEquity','current_ratio':'currentRatio','quick_ratio':'quickRatio','dividend_yield':'dividendRate' if derived_yield is not None else 'trailingAnnualDividendYield','free_cashflow':'freeCashflow','total_cash':'totalCash','total_debt':'totalDebt'}
-        yahoo_quality = td.get('data_quality', {}).get('fields', {})
-        twelve_quality = tds.get('data_quality', {}).get('fields', {})
-        for field, details in data['_field_sources'].items():
-            provenance = twelve_quality.get(field) if details['source']=='Twelve Data' else yahoo_quality.get('info.'+metric_keys.get(field,''))
+        quality_by_src = {
+            'fhm': fhm.get('data_quality', {}).get('fields', {}),
+            'tds': tds.get('data_quality', {}).get('fields', {}),
+            'yst': yst.get('data_quality', {}).get('fields', {}),
+            'yc': yc.get('data_quality', {}).get('fields', {}),
+            'info': td.get('data_quality', {}).get('fields', {}),
+            'stmtv': stmt_val_sources,
+        }
+        source_labels = {
+            'fhm': 'Finnhub', 'tds': 'Twelve Data',
+            'yst': 'Calculated from Yahoo financial statements',
+            'yc': 'Yahoo Finance chart', 'fi': 'Yahoo Finance',
+            'info': 'Yahoo Finance', 'stmtv': 'Calculated from Yahoo price and financial statements',
+        }
+        field_sources = {}
+        for field, src_key in chosen.items():
+            meta = {'source': source_labels.get(src_key, 'Provider')}
+            q_key = 'info.' + metric_keys.get(field, '') if src_key == 'info' else field
+            provenance = quality_by_src.get(src_key, {}).get(q_key)
             if provenance:
-                details.update(provenance)
+                meta.update(provenance)
+            field_sources[field] = meta
         if roe_period:
-            data['_field_sources']['roe'] = {'source': 'Calculated from Yahoo financial statements', 'observation_date': roe_period, 'calculation': 'Net income / ending shareholder equity, matching reporting date'}
+            field_sources['roe'] = {
+                'source': 'Calculated from Yahoo financial statements',
+                'observation_date': roe_period,
+                'observation_kind': 'financial_statement',
+                'calculation': 'Net income / ending shareholder equity, matching reporting date',
+            }
+        data['_field_sources'] = field_sources
         _set(k, data, 3600)
         return data
     except Exception as e:
@@ -631,32 +836,71 @@ def get_metrics(symbol):
 
 
 
+def _yahoo_recommendations_raw(symbol):
+    sb = buy = hold = sell = ssell = 0
+    try:
+        t = yf.Ticker(symbol)
+        rdf = t.recommendations
+        if rdf is not None and not rdf.empty:
+            for _, row in rdf.tail(10).iterrows():
+                g = str(row.get("To Grade", row.get("Action", ""))).lower()
+                if "strong buy" in g:                                          sb    += 1
+                elif any(x in g for x in ["buy","outperform","overweight"]):   buy   += 1
+                elif any(x in g for x in ["hold","neutral","equal"]):          hold  += 1
+                elif any(x in g for x in ["strong sell","underperform","underweight"]): ssell += 1
+                elif "sell" in g:                                              sell  += 1
+    except Exception as exc:
+        note_error(exc)
+    total = sb + buy + hold + sell + ssell
+    if total == 0:
+        return {"error": "missing_coverage"}
+    return {"strong_buy": sb, "buy": buy, "hold": hold, "sell": sell, "strong_sell": ssell, "total": total, "_source": "Yahoo Finance"}
+
+
 def get_analyst(symbol):
-    """Uses shared ticker info; recommendations fetched separately (cached 1h)."""
+    """Finnhub recommendations for US equities, with Yahoo .info/recommendations fallback."""
     k = f"analyst:{symbol}"
     c = _get(k)
     if c:
         return c
     try:
+        import market_providers as mp
+        fhr = mp.finnhub_recommendation(symbol) if cache_enabled() and mp.classify_symbol(symbol) == "us" else {}
         td   = _get_ticker_data(symbol)
         info = td.get("info", {})
 
-        sb = buy = hold = sell = ssell = 0
-        try:
-            t   = yf.Ticker(symbol)
-            rdf = t.recommendations
-            if rdf is not None and not rdf.empty:
-                for _, row in rdf.tail(10).iterrows():
-                    g = str(row.get("To Grade", row.get("Action", ""))).lower()
-                    if "strong buy" in g:                                          sb    += 1
-                    elif any(x in g for x in ["buy","outperform","overweight"]):   buy   += 1
-                    elif any(x in g for x in ["hold","neutral","equal"]):          hold  += 1
-                    elif any(x in g for x in ["strong sell","underperform","underweight"]): ssell += 1
-                    elif "sell" in g:                                              sell  += 1
-        except Exception:
-            pass
+        if fhr and fhr.get("total"):
+            data = {
+                "symbol":        symbol,
+                "consensus":     fhr["consensus"],
+                "strong_buy":    fhr.get("strong_buy", 0),
+                "buy":           fhr.get("buy", 0),
+                "hold":          fhr.get("hold", 0),
+                "sell":          fhr.get("sell", 0),
+                "strong_sell":   fhr.get("strong_sell", 0),
+                "total":         fhr.get("total", 0),
+                "target_mean":   _safe(info.get("targetMeanPrice")),
+                "target_high":   _safe(info.get("targetHighPrice")),
+                "target_low":    _safe(info.get("targetLowPrice")),
+                "analyst_count": fhr.get("analyst_count") or fhr.get("total", 0),
+                "_source":       "Finnhub",
+            }
+            fh_fields = dict(fhr.get("data_quality", {}).get("fields", {}))
+            info_q = td.get("data_quality", {}).get("fields", {})
+            for tf, tk in (("target_mean", "targetMeanPrice"), ("target_high", "targetHighPrice"), ("target_low", "targetLowPrice")):
+                if data[tf] is not None and "info." + tk in info_q:
+                    fh_fields[tf] = info_q["info." + tk]
+            data["_field_sources"] = fh_fields
+            _set(k, data, 3600)
+            return data
 
-        total     = sb + buy + hold + sell + ssell
+        yrec = _yahoo_recommendations(symbol) if cache_enabled() else _yahoo_recommendations_raw(symbol)
+        sb = int(yrec.get("strong_buy", 0) or 0)
+        buy = int(yrec.get("buy", 0) or 0)
+        hold = int(yrec.get("hold", 0) or 0)
+        sell = int(yrec.get("sell", 0) or 0)
+        ssell = int(yrec.get("strong_sell", 0) or 0)
+        total = sb + buy + hold + sell + ssell
         ck        = info.get("recommendationKey", "").lower()
         cm        = {"strong_buy":"Strong Buy","buy":"Buy","hold":"Hold","sell":"Sell","strong_sell":"Strong Sell"}
         consensus = cm.get(ck, "N/A")
@@ -899,16 +1143,30 @@ def get_candles(symbol, tf="3M"):
 
 # ── Dashboard composite ────────────────────────────────────────────────────────
 def get_full_dashboard(symbol):
-    """
-    After fix: _get_ticker_data() is called ONCE → ~1 Yahoo HTTP call total
-    (shared across profile, metrics, analyst). Quote uses Twelve Data first.
-    """
+    """Fetch profile, quote, metrics, and analyst sections concurrently."""
+    from concurrent.futures import ThreadPoolExecutor
+    import contextvars
+
+    tasks = {
+        "profile": get_profile,
+        "quote": get_quote,
+        "metrics": get_metrics,
+        "analyst": get_analyst,
+    }
+    results = {}
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="si-dash") as pool:
+        futures = {
+            name: pool.submit(contextvars.copy_context().run, fn, symbol)
+            for name, fn in tasks.items()
+        }
+        for name, fut in futures.items():
+            try:
+                results[name] = fut.result(timeout=30)
+            except Exception as exc:
+                results[name] = {"error": str(exc)}
     data = {
-        "symbol":     symbol,
-        "profile":    get_profile(symbol),
-        "quote":      get_quote(symbol),
-        "metrics":    get_metrics(symbol),
-        "analyst":    get_analyst(symbol),
+        "symbol": symbol,
+        **results,
         "fetched_at": datetime.now(timezone.utc).isoformat(),
     }
     data["data_quality"] = {key: data[key].get("data_quality", {}) for key in ("profile", "quote", "metrics", "analyst")}
@@ -939,9 +1197,10 @@ def cache_stats():
     return {"entries": len(entries), "keys": entries}
 
 
-_twelve_data_quote = cached('twelve_quote', 900)(_twelve_data_quote)
-_get_ticker_data = cached('yahoo_info')(_get_ticker_data)
-_twelve_data_statistics = cached('twelve_statistics')(_twelve_data_statistics)
+_twelve_data_quote_cached = cached('twelve_quote', 900, propagate_errors=False)(_twelve_data_quote_raw)
+_get_ticker_data = cached('yahoo_info', propagate_errors=False)(_get_ticker_data)
+_twelve_data_statistics_cached = cached('twelve_statistics', propagate_errors=False)(_twelve_data_statistics_raw)
+_yahoo_recommendations = cached('yahoo_recommendations', 86400, propagate_errors=False)(_yahoo_recommendations_raw)
 get_profile = cached('profile')(get_profile)
 get_quote = cached('quote')(get_quote)
 get_metrics = cached('metrics')(get_metrics)

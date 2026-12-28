@@ -13,3 +13,14 @@ test('retained and calculated values explain dates, periods, benchmark and sourc
  assert.match(html,/Last available/);assert.match(html,/2026-10-26/);assert.match(html,/120 aligned returns/);assert.match(html,/\^NSEI/);
  assert.ok(!api.qualityNote({source:'<script>alert(1)</script>'}).includes('<script>'));
 });
+test('financial statement dates and plan restrictions are clearly labelled',()=>{
+ const stmt=api.qualityNote({freshness:'fresh',source:'Yahoo statements',observation_date:'2026-03-31',observation_kind:'financial_statement'});
+ assert.match(stmt,/Fiscal period ending 2026-03-31/);
+ const restricted=api.qualityNote({freshness:'unavailable',reason:'plan_restricted',source:'Twelve Data'});
+ assert.match(restricted,/higher provider plan/);
+});
+test('desktop template no longer references undefined renderMFResults',()=>{
+ const html=fs.readFileSync('templates/chat_enhanced.html','utf8');
+ assert.ok(!html.includes('renderMFResults('));
+ assert.match(html,/runMFSearch\(\)/);
+});
