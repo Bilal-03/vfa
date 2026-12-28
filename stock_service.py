@@ -32,6 +32,19 @@ def _td_key():
     return os.environ.get("TWELVE_DATA_KEY", "").strip()
 
 
+def providers_enabled():
+    """Decoupled from cache_enabled() so local dev gets Finnhub/Yahoo crumb-free parity."""
+    return os.environ.get("MARKET_PROVIDERS_ENABLED", "true").lower() not in {"false", "0", "no"}
+
+
+def _truncate_words(text, limit=400):
+    s = (text or "").strip()
+    if len(s) <= limit:
+        return s
+    cut = s[:limit].rsplit(" ", 1)[0].rstrip(" ,.;:-")
+    return (cut or s[:limit].rstrip()) + "…"
+
+
 def _td_allow_call():
     now = time.time()
     with _td_rate_lock:
@@ -234,7 +247,9 @@ KNOWN_DOMAINS = {
     "SUNPHARMA":"sunpharma.com",  "SUNPHARMA.NS":"sunpharma.com",
     "WIPRO":    "wipro.com",      "WIPRO.NS":    "wipro.com",
     "HCLTECH":  "hcltech.com",    "HCLTECH.NS":  "hcltech.com",
-    "TATAMOTORS":"tatamotors.com","TATAMOTORS.NS":"tatamotors.com",
+    "TMPV":     "tatamotors.com", "TMPV.NS":     "tatamotors.com",
+    "TMCV":     "tatamotors.com", "TMCV.NS":     "tatamotors.com",
+    "LTM":      "ltimindtree.com","LTM.NS":      "ltimindtree.com",
     "ONGC":     "ongcindia.com",  "ONGC.NS":     "ongcindia.com",
     "NTPC":     "ntpc.co.in",     "NTPC.NS":     "ntpc.co.in",
     "POWERGRID":"powergridindia.com","POWERGRID.NS":"powergridindia.com",
@@ -253,7 +268,7 @@ KNOWN_DOMAINS = {
     "HEROMOTOCO":"heromotocorp.com","HEROMOTOCO.NS":"heromotocorp.com",
     "BPCL":     "bharatpetroleum.com","BPCL.NS": "bharatpetroleum.com",
     "SUZLON":   "suzlon.com",     "SUZLON.NS":   "suzlon.com",
-    "ZOMATO":   "zomato.com",     "ZOMATO.NS":   "zomato.com",
+    "ETERNAL":  "eternal.com",    "ETERNAL.NS":  "eternal.com",
     "PAYTM":    "paytm.com",      "PAYTM.NS":    "paytm.com",
     "NYKAA":    "nykaa.com",      "NYKAA.NS":    "nykaa.com",
     "DLF":      "dlf.in",         "DLF.NS":      "dlf.in",
@@ -322,9 +337,9 @@ def get_profile(symbol):
     from urllib.parse import urlparse
     import market_providers as mp
 
-    fh = mp.finnhub_profile(symbol) if cache_enabled() and mp.classify_symbol(symbol) == "us" else {}
-    ys = mp.yahoo_search(symbol) if cache_enabled() else {}
-    yc = mp.yahoo_chart(symbol) if cache_enabled() else {}
+    fh = mp.finnhub_profile(symbol) if providers_enabled() and mp.classify_symbol(symbol) == "us" else {}
+    ys = mp.yahoo_search(symbol) if providers_enabled() else {}
+    yc = mp.yahoo_chart(symbol) if providers_enabled() else {}
     td = _get_ticker_data(symbol)
     info = td.get("info", {})
 
@@ -380,7 +395,7 @@ def get_profile(symbol):
         ("fh", fh.get("industry")),
     )
     country, cty_src = pick_profile("country", ("fh", fh.get("country")), ("info", info.get("country")))
-    desc = (info.get("longBusinessSummary") or "")[:400] or None
+    desc = _truncate_words(info.get("longBusinessSummary"), 400) or None
     employees = info.get("fullTimeEmployees")
     mcap, mcap_src = pick_profile("market_cap", ("fh", fh.get("market_cap")), ("info", info.get("marketCap")))
     logo = info.get("logo_url") or fh.get("logo") or _get_logo(symbol, website)
@@ -452,7 +467,7 @@ def get_quote(symbol):
     is_us = mp.classify_symbol(symbol) == "us"
 
     # ── Tier 1: Finnhub (US only, when FINNHUB_API_KEY is configured) ──────────
-    if cache_enabled() and is_us:
+    if providers_enabled() and is_us:
         fh_q = mp.finnhub_quote(symbol)
         if fh_q and (fh_q.get("current") or 0) > 0 and not fh_q.get("error"):
             fh_q = dict(fh_q)
@@ -478,7 +493,7 @@ def get_quote(symbol):
         return td_quote
 
     # ── Tier 3: Yahoo crumb-free chart v8 (works on Render & locally) ──────────
-    if cache_enabled():
+    if providers_enabled():
         yc = mp.yahoo_chart(symbol)
         if yc and (yc.get("current") or 0) > 0 and not yc.get("error"):
             data = {
@@ -696,10 +711,10 @@ def get_metrics(symbol):
         import market_providers as mp
         is_us = mp.classify_symbol(symbol) == "us"
 
-        fhm = mp.finnhub_metrics(symbol) if cache_enabled() and is_us else {}
+        fhm = mp.finnhub_metrics(symbol) if providers_enabled() and is_us else {}
         tds = _twelve_data_statistics(symbol)
-        yc = mp.yahoo_chart(symbol) if cache_enabled() else {}
-        yst = mp.yahoo_statements(symbol) if cache_enabled() else {}
+        yc = mp.yahoo_chart(symbol) if providers_enabled() else {}
+        yst = mp.yahoo_statements(symbol) if providers_enabled() else {}
 
         # Derive PE & P/B from statement EPS/BVPS + latest chart price (converting FX if needed)
         cur_price = (yc or {}).get("current")
@@ -865,7 +880,7 @@ def get_analyst(symbol):
         return c
     try:
         import market_providers as mp
-        fhr = mp.finnhub_recommendation(symbol) if cache_enabled() and mp.classify_symbol(symbol) == "us" else {}
+        fhr = mp.finnhub_recommendation(symbol) if providers_enabled() and mp.classify_symbol(symbol) == "us" else {}
         td   = _get_ticker_data(symbol)
         info = td.get("info", {})
 
@@ -1093,7 +1108,26 @@ def get_candles(symbol, tf="3M"):
         interval = _TF_INTERVAL.get(tf, "1d")
         start, end = _tf_dates(tf)
         ticker = yf.Ticker(symbol)
-        if tf == "5Y":
+        if tf == "1D":
+            # Fetch 5 calendar days so weekends/long holidays always yield the latest trading session.
+            hist = ticker.history(period="5d", interval="5m")
+            if not hist.empty:
+                hist = hist.dropna(subset=["Open", "High", "Low", "Close"])
+                if not hist.empty:
+                    import pandas as _pd
+                    from market_providers import classify_symbol
+                    if classify_symbol(symbol) == "crypto":
+                        hist = hist.loc[hist.index >= hist.index[-1] - _pd.Timedelta(hours=24)]
+                    else:
+                        hist = hist.loc[hist.index.date == hist.index[-1].date()]
+        elif tf == "1W":
+            hist = ticker.history(period="1mo", interval="15m")
+            if not hist.empty:
+                hist = hist.dropna(subset=["Open", "High", "Low", "Close"])
+                if not hist.empty:
+                    import pandas as _pd
+                    hist = hist.loc[hist.index >= hist.index[-1] - _pd.Timedelta(days=7)]
+        elif tf == "5Y":
             hist = ticker.history(period="5y", interval="1wk")
         elif tf == "MAX":
             hist = ticker.history(period="max", interval="1mo")

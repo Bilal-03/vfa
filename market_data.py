@@ -2,6 +2,7 @@ import requests
 import traceback
 import yfinance as yf
 import os
+import threading
 import time as _time
 from datetime import datetime, time as dt_time
 import pytz
@@ -147,9 +148,9 @@ def get_market_indices():
                 if item:
                     result.append(item)
                     found_names.add(nse_name)
-                    print(f"  ✓ {display}: ₹{item['value']:,.2f} ({item['pct']:+.2f}%) [Yahoo]")
+                    print(f"  ✓ {label}: ₹{item['value']:,.2f} ({item['pct']:+.2f}%) [Yahoo]")
                 else:
-                    print(f"  ✗ {display}: no data from Yahoo either")
+                    print(f"  ✗ {label}: no data from Yahoo either")
 
     # SENSEX - always from Yahoo (BSE index, not on NSE allIndices)
     sensex = _yahoo_index('^BSESN', 'SENSEX')
@@ -220,21 +221,27 @@ def get_nifty_turnover():
 
 # Cache for nifty50 data — 5 min TTL prevents 50-symbol Yahoo loop on every request
 _nifty50_cache = {'ts': 0, 'data': []}
+_nifty50_lock = threading.Lock()
 _NIFTY50_TTL = 300  # 5 minutes
 
 
 def _get_all_nifty50_data():
     """
     Fetch per-stock data for NIFTY 50 constituents.
-    Cached for 5 minutes to prevent 50+ individual yfinance calls per request.
-    Tries NSE equity-stockIndices API first (skipped when SKIP_NSE=true),
-    falls back to Yahoo Finance batch via yf.download().
-    Returns list of dicts: {symbol, price, change, pChange, volume}
+    Single-flight lock + 5 min TTL prevents 4 parallel Home requests from racing.
     """
-    # Return cached data if fresh
     if _time.time() - _nifty50_cache['ts'] < _NIFTY50_TTL and _nifty50_cache['data']:
         print(f"  ✓ NIFTY 50 data from cache ({len(_nifty50_cache['data'])} stocks)")
         return _nifty50_cache['data']
+
+    with _nifty50_lock:
+        if _time.time() - _nifty50_cache['ts'] < _NIFTY50_TTL and _nifty50_cache['data']:
+            return _nifty50_cache['data']
+        return _fetch_all_nifty50_data_unlocked()
+
+
+def _fetch_all_nifty50_data_unlocked():
+    """Internal uncached batch fetch (caller holds _nifty50_lock)."""
 
     result = []
 
@@ -352,10 +359,10 @@ def _get_nifty50_symbols():
         'HINDUNILVR', 'ITC', 'SBIN', 'BHARTIARTL', 'BAJFINANCE',
         'ASIANPAINT', 'MARUTI', 'KOTAKBANK', 'LT', 'AXISBANK',
         'TITAN', 'SUNPHARMA', 'ULTRACEMCO', 'NESTLEIND', 'WIPRO',
-        'HCLTECH', 'TATAMOTORS', 'ONGC', 'NTPC', 'M&M',
+        'HCLTECH', 'TMPV', 'TMCV', 'ONGC', 'NTPC', 'M&M',
         'POWERGRID', 'JSWSTEEL', 'BAJAJFINSV', 'ADANIENT', 'ADANIPORTS',
         'COALINDIA', 'TECHM', 'INDUSINDBK', 'TATASTEEL', 'GRASIM',
         'HINDALCO', 'CIPLA', 'DRREDDY', 'EICHERMOT', 'DIVISLAB',
         'BRITANNIA', 'BAJAJ-AUTO', 'APOLLOHOSP', 'SBILIFE', 'HEROMOTOCO',
-        'BPCL', 'TATACONSUM', 'LTIM', 'SHREECEM', 'UPL'
+        'BPCL', 'TATACONSUM', 'LTM', 'SHREECEM', 'UPL', 'ETERNAL'
     ]

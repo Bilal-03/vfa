@@ -33,7 +33,9 @@ from json_provider import FiniteJSONProvider
 app.json = FiniteJSONProvider(app)
 APP_COMMIT = os.environ.get('RENDER_GIT_COMMIT') or os.environ.get('APP_COMMIT', 'local')
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "fallback-dev-key")
-app.config['TEMPLATES_AUTO_RELOAD'] = True
+if (os.environ.get('FLASK_ENV') == 'production' or os.environ.get('RENDER') == 'true') and app.secret_key == 'fallback-dev-key':
+    print("⚠️ WARNING: FLASK_SECRET_KEY is not set in production; using fallback dev key.")
+app.config['TEMPLATES_AUTO_RELOAD'] = os.environ.get('FLASK_ENV') != 'production'
 app.config['PORTFOLIO_STORAGE'] = os.environ.get('PORTFOLIO_STORAGE', 'supabase').lower()
 from local_portfolio import configure as configure_local_portfolio
 configure_local_portfolio(app)
@@ -58,109 +60,152 @@ def favicon():
     return app.send_static_file('favicon.ico')
 
 # ─── Portfolio API Routes ──────────────────────────────────────────────────────
+def _validate_portfolio_username(raw):
+    username = (raw or '').strip()
+    if not isinstance(raw, str) or not re.fullmatch(r'[A-Za-z0-9_\-]{2,30}', username):
+        raise ValueError('Username must be 2-30 letters, numbers, _ or -.')
+    return username
+
+
+def _escape_like(value):
+    # Escape SQL LIKE wildcards so usernames containing '_' or '%' match literally.
+    return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+
+def _validate_portfolio_holding(h):
+    import math
+    from insights_service import symbol as validate_symbol
+    if not isinstance(h, dict):
+        raise ValueError('Invalid holding.')
+    sym = validate_symbol(h.get('symbol'))
+    qty = float(h.get('qty', 0))
+    avg = float(h.get('avg', h.get('avg_price', 0)))
+    if not math.isfinite(qty) or not math.isfinite(avg) or not (0 < qty <= 1e12) or not (0 < avg <= 1e12):
+        raise ValueError('Quantity and average price must be positive finite values.')
+    added_at = int(h.get('added_at') or h.get('addedAt') or _time.time() * 1000)
+    if not (0 < added_at < 2**63):
+        raise ValueError('Invalid holding timestamp.')
+    return sym, qty, avg, added_at
+
+
 @app.route('/api/portfolio/identify', methods=['POST'])
 def portfolio_identify():
     """Register or login a user by username only (no password)."""
     data = request.get_json(silent=True) or {}
-    username = (data.get('username') or '').strip()
-    if not username or len(username) < 2 or len(username) > 30:
-        return jsonify({'error': 'Username must be 2-30 characters'}), 400
-    import re as _re
-    if not _re.match(r'^[A-Za-z0-9_\-]+$', username):
-        return jsonify({'error': 'Only letters, numbers, _ and - allowed'}), 400
+    if not isinstance(data, dict):
+        return jsonify({'error': 'A JSON object is required'}), 400
+    try:
+        username = _validate_portfolio_username(data.get('username'))
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
     try:
         sb = _supa()
-        # Check if user exists
-        res = sb.table('users').select('*').ilike('username', username).execute()
-        if res.data:
-            user = res.data[0]
+        res = sb.table('users').select('*').ilike('username', _escape_like(username)).execute()
+        exact = [u for u in (res.data or []) if u.get('username', '').lower() == username.lower()]
+        if exact:
+            user = exact[0]
         else:
-            # Insert new user
             ts = int(_time.time())
             ins = sb.table('users').insert({'username': username, 'created_at': ts}).execute()
             user = ins.data[0]
         return jsonify({'ok': True, 'username': user['username'], 'created_at': user['created_at']})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    except Exception:
+        app.logger.exception('Portfolio identify error')
+        return jsonify({'error': 'Portfolio service unavailable'}), 500
 
 @app.route('/api/portfolio/load')
 def portfolio_load():
     """Load all holdings for a user."""
-    username = (request.args.get('username') or '').strip()
-    if not username:
-        return jsonify({'error': 'Missing username'}), 400
+    try:
+        username = _validate_portfolio_username(request.args.get('username'))
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
     try:
         sb = _supa()
-        res = sb.table('portfolios').select('symbol, qty, avg_price, added_at') \
-                .ilike('username', username).order('added_at').execute()
-        holdings = [{'symbol': r['symbol'], 'qty': r['qty'], 'avg': r['avg_price'], 'addedAt': r['added_at']} for r in res.data]
+        res = sb.table('portfolios').select('username, symbol, qty, avg_price, added_at') \
+                .ilike('username', _escape_like(username)).order('added_at').execute()
+        holdings = [
+            {'symbol': r['symbol'], 'qty': r['qty'], 'avg': r['avg_price'], 'addedAt': r['added_at']}
+            for r in (res.data or []) if r.get('username', '').lower() == username.lower()
+        ]
         return jsonify({'holdings': holdings})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    except Exception:
+        app.logger.exception('Portfolio load error')
+        return jsonify({'error': 'Portfolio service unavailable'}), 500
 
 @app.route('/api/portfolio/save', methods=['POST'])
 def portfolio_save():
     """Upsert a holding for a user."""
     data = request.get_json(silent=True) or {}
-    username = (data.get('username') or '').strip()
-    symbol   = (data.get('symbol') or '').strip().upper()
-    qty      = data.get('qty')
-    avg      = data.get('avg')
-    added_at = data.get('added_at') or int(_time.time() * 1000)
-    if not username or not symbol or qty is None or avg is None:
-        return jsonify({'error': 'Missing fields'}), 400
+    if not isinstance(data, dict):
+        return jsonify({'error': 'A JSON object is required'}), 400
+    try:
+        username = _validate_portfolio_username(data.get('username'))
+        symbol, qty, avg, added_at = _validate_portfolio_holding(data)
+    except (ValueError, TypeError, OverflowError) as e:
+        return jsonify({'error': str(e) or 'Invalid holding data'}), 400
     try:
         sb = _supa()
-        # Ensure user exists
         sb.table('users').upsert({'username': username, 'created_at': int(_time.time())}, on_conflict='username').execute()
-        # Upsert holding
         sb.table('portfolios').upsert({
             'username': username, 'symbol': symbol,
-            'qty': float(qty), 'avg_price': float(avg), 'added_at': int(added_at)
+            'qty': qty, 'avg_price': avg, 'added_at': added_at
         }, on_conflict='username,symbol').execute()
         return jsonify({'ok': True})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    except Exception:
+        app.logger.exception('Portfolio save error')
+        return jsonify({'error': 'Portfolio service unavailable'}), 500
 
 @app.route('/api/portfolio/delete', methods=['POST'])
 def portfolio_delete():
     """Remove a holding for a user."""
     data = request.get_json(silent=True) or {}
-    username = (data.get('username') or '').strip()
-    symbol   = (data.get('symbol') or '').strip().upper()
-    if not username or not symbol:
-        return jsonify({'error': 'Missing fields'}), 400
+    if not isinstance(data, dict):
+        return jsonify({'error': 'A JSON object is required'}), 400
+    try:
+        from insights_service import symbol as validate_symbol
+        username = _validate_portfolio_username(data.get('username'))
+        symbol = validate_symbol(data.get('symbol'))
+    except (ValueError, TypeError) as e:
+        return jsonify({'error': str(e) or 'Invalid delete request'}), 400
     try:
         sb = _supa()
-        sb.table('portfolios').delete().ilike('username', username).eq('symbol', symbol).execute()
+        sb.table('portfolios').delete().ilike('username', _escape_like(username)).eq('symbol', symbol).execute()
         return jsonify({'ok': True})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    except Exception:
+        app.logger.exception('Portfolio delete error')
+        return jsonify({'error': 'Portfolio service unavailable'}), 500
 
 @app.route('/api/portfolio/sync', methods=['POST'])
 def portfolio_sync():
-    """Full sync — replace all holdings for user with the provided list."""
+    """Full sync — validate all holdings first, then replace rows for the user."""
     data = request.get_json(silent=True) or {}
-    username = (data.get('username') or '').strip()
-    holdings = data.get('holdings', [])
-    if not username:
-        return jsonify({'error': 'Missing username'}), 400
+    if not isinstance(data, dict):
+        return jsonify({'error': 'A JSON object is required'}), 400
+    try:
+        username = _validate_portfolio_username(data.get('username'))
+        raw_holdings = data.get('holdings', [])
+        if not isinstance(raw_holdings, list) or len(raw_holdings) > 500:
+            raise ValueError('Invalid holdings list.')
+        validated = [_validate_portfolio_holding(h) for h in raw_holdings]
+        if len({sym for sym, *_ in validated}) != len(validated):
+            raise ValueError('Duplicate symbols in replacement holdings.')
+    except (ValueError, TypeError, OverflowError) as e:
+        return jsonify({'error': str(e) or 'Invalid holdings payload'}), 400
     try:
         sb = _supa()
         sb.table('users').upsert({'username': username, 'created_at': int(_time.time())}, on_conflict='username').execute()
-        sb.table('portfolios').delete().ilike('username', username).execute()
-        rows = []
-        for h in holdings:
-            sym = (h.get('symbol') or '').strip().upper()
-            if not sym: continue
-            rows.append({'username': username, 'symbol': sym,
-                         'qty': float(h.get('qty', 0)), 'avg_price': float(h.get('avg', 0)),
-                         'added_at': int(h.get('addedAt', _time.time() * 1000))})
+        sb.table('portfolios').delete().ilike('username', _escape_like(username)).execute()
+        rows = [
+            {'username': username, 'symbol': sym, 'qty': qty, 'avg_price': avg, 'added_at': added_at}
+            for sym, qty, avg, added_at in validated
+        ]
         if rows:
             sb.table('portfolios').insert(rows).execute()
         return jsonify({'ok': True})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    except Exception:
+        app.logger.exception('Portfolio sync error')
+        return jsonify({'error': 'Portfolio service unavailable'}), 500
 
 
 
@@ -169,28 +214,23 @@ def portfolio_sync():
 
 @app.route('/api/portfolio/debug')
 def portfolio_debug():
-    """Debug: show raw Supabase data for a username (no auth — remove in prod)."""
-    if os.environ.get('FLASK_ENV') == 'production' or os.environ.get('RENDER') == 'true':
+    """Debug: show raw Supabase data for a single username in non-production Supabase mode only."""
+    if (os.environ.get('FLASK_ENV') == 'production'
+            or os.environ.get('RENDER') == 'true'
+            or app.config.get('PORTFOLIO_STORAGE') != 'supabase'):
         return jsonify({'error': 'Not found'}), 404
-    username = (request.args.get('username') or '').strip()
-    if not username:
-        return jsonify({'error': 'Pass ?username=YourName'}), 400
+    try:
+        username = _validate_portfolio_username(request.args.get('username'))
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
     try:
         sb = _supa()
-        # Check users table
-        users = sb.table('users').select('*').ilike('username', username).execute()
-        # Check portfolios table - try without ordering first
-        portfolios = sb.table('portfolios').select('*').ilike('username', username).execute()
-        # Also try exact match
-        portfolios_exact = sb.table('portfolios').select('*').eq('username', username).execute()
-        # Get all usernames in portfolios table (first 20)
-        all_users = sb.table('portfolios').select('username').limit(20).execute()
+        users = sb.table('users').select('*').ilike('username', _escape_like(username)).execute()
+        portfolios = sb.table('portfolios').select('*').ilike('username', _escape_like(username)).execute()
         return jsonify({
             'queried_username': username,
             'users_table': users.data,
-            'portfolios_ilike': portfolios.data,
-            'portfolios_exact': portfolios_exact.data,
-            'all_portfolio_usernames': [r['username'] for r in all_users.data],
+            'portfolios': portfolios.data,
         })
     except Exception as e:
         return jsonify({'error': str(e), 'type': type(e).__name__}), 500
@@ -244,12 +284,12 @@ STOCK_TICKERS = {
     "hcl": "HCLTECH.NS", "hcltech": "HCLTECH.NS",
     "wipro": "WIPRO.NS",
     "techm": "TECHM.NS", "techmahindra": "TECHM.NS",
-    "ltim": "LTIM.NS", "mindtree": "LTIM.NS",
+    "ltim": "LTM.NS", "ltm": "LTM.NS", "mindtree": "LTM.NS",
     "ofss": "OFSS.NS", "oracle": "OFSS.NS",
     "mphasis": "MPHASIS.NS",
     "persistent": "PERSISTENT.NS",
     "maruti": "MARUTI.NS",
-    "tatamotors": "TATAMOTORS.NS",
+    "tatamotors": "TMPV.NS", "tmpv": "TMPV.NS", "tmcv": "TMCV.NS",
     "mahindra": "M&M.NS", "m&m": "M&M.NS",
     "bajajauto": "BAJAJ-AUTO.NS",
     "eicher": "EICHERMOT.NS", "eichermot": "EICHERMOT.NS",
@@ -283,7 +323,7 @@ STOCK_TICKERS = {
     "colgate": "COLPAL.NS", "colpal": "COLPAL.NS",
     "varun": "VBL.NS", "vbl": "VBL.NS",
     "ubl": "UBL.NS",
-    "zomato": "ZOMATO.NS",
+    "zomato": "ETERNAL.NS", "eternal": "ETERNAL.NS",
     "avenue": "DMART.NS", "dmart": "DMART.NS",
     "trent": "TRENT.NS",
     "havells": "HAVELLS.NS",
@@ -483,29 +523,34 @@ def get_stock_full(symbol_or_query):
         result['error_weekly'] = str(e)
     return result
 
+def _stock_sym_currency(ticker):
+    return '$' if not str(ticker or '').endswith(('.NS', '.BO')) else '₹'
+
 def get_stock_price(query):
     d = get_stock_full(query)
     if 'error' in d:
         return f"❌ {d['error']}"
     s = d.get('symbol','')
+    c = _stock_sym_currency(d.get('ticker', s))
     return (f"📊 <strong>{s}</strong><br>"
-            f"💰 <strong>Current Price:</strong> ₹{d.get('current',0):.2f}<br>"
+            f"💰 <strong>Current Price:</strong> {c}{d.get('current',0):.2f}<br>"
             f"📈 <strong>Change:</strong> {d.get('change',0):+.2f} ({d.get('change_pct',0):+.2f}%)<br>"
-            f"📉 <strong>Day High:</strong> ₹{d.get('day_high',0):.2f}<br>"
-            f"📊 <strong>Day Low:</strong> ₹{d.get('day_low',0):.2f}<br>"
-            f"🔓 <strong>Open:</strong> ₹{d.get('open',0):.2f}<br>"
-            f"🔒 <strong>Prev Close:</strong> ₹{d.get('prev_close',0):.2f}")
+            f"📉 <strong>Day High:</strong> {c}{d.get('day_high',0):.2f}<br>"
+            f"📊 <strong>Day Low:</strong> {c}{d.get('day_low',0):.2f}<br>"
+            f"🔓 <strong>Open:</strong> {c}{d.get('open',0):.2f}<br>"
+            f"🔒 <strong>Prev Close:</strong> {c}{d.get('prev_close',0):.2f}")
 
 def get_stock_weekly(query):
     d = get_stock_full(query)
     if 'error' in d:
         return f"❌ {d['error']}"
     s = d.get('symbol','')
+    c = _stock_sym_currency(d.get('ticker', s))
     return (f"📊 <strong>Weekly - {s}</strong><br><br>"
-            f"🔓 <strong>Week Open:</strong> ₹{d.get('week_open',0):.2f}<br>"
-            f"🔒 <strong>Week Close:</strong> ₹{d.get('week_close',0):.2f}<br>"
-            f"📈 <strong>Week High:</strong> ₹{d.get('week_high',0):.2f}<br>"
-            f"📉 <strong>Week Low:</strong> ₹{d.get('week_low',0):.2f}<br>"
+            f"🔓 <strong>Week Open:</strong> {c}{d.get('week_open',0):.2f}<br>"
+            f"🔒 <strong>Week Close:</strong> {c}{d.get('week_close',0):.2f}<br>"
+            f"📈 <strong>Week High:</strong> {c}{d.get('week_high',0):.2f}<br>"
+            f"📉 <strong>Week Low:</strong> {c}{d.get('week_low',0):.2f}<br>"
             f"💹 <strong>Change:</strong> {d.get('week_change',0):+.2f} ({d.get('week_pct',0):+.2f}%)")
 
 def _is_mobile(request):
@@ -541,25 +586,52 @@ def chat():
     user_input = request.form.get("msg", "")
     return process_user_input(user_input)
 
+_FX_CACHE = {}
+
 @app.route("/currency_convert")
 def currency_convert():
+    import math
+    from_currency = (request.args.get("from") or "USD").upper().strip()
+    to_currency   = (request.args.get("to") or "INR").upper().strip()
+    if not re.fullmatch(r'[A-Z]{3}', from_currency) or not re.fullmatch(r'[A-Z]{3}', to_currency):
+        return jsonify({"error": "Invalid currency code."}), 400
     try:
-        from_currency = request.args.get("from", "USD").upper()
-        to_currency   = request.args.get("to", "INR").upper()
-        amount        = float(request.args.get("amount", 1))
-        url = f"https://api.frankfurter.app/latest?from={from_currency}&to={to_currency}"
-        r   = requests.get(url, timeout=8)
-        r.raise_for_status()
-        data = r.json()
-        rate = data["rates"].get(to_currency)
-        if rate is None:
-            return jsonify({"error": "Rate not found"}), 404
-        return jsonify({
-            "from": from_currency, "to": to_currency, "amount": amount,
-            "rate": rate, "converted": round(amount * rate, 4), "date": data.get("date", ""),
-        })
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        amount = float(request.args.get("amount", 1))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid amount."}), 400
+    if not math.isfinite(amount) or amount < 0:
+        return jsonify({"error": "Amount must be a non-negative finite number."}), 400
+    if from_currency == to_currency:
+        return jsonify({"from": from_currency, "to": to_currency, "amount": amount, "rate": 1.0, "converted": round(amount, 4), "date": ""})
+    key = (from_currency, to_currency)
+    cached_fx = _FX_CACHE.get(key)
+    if cached_fx and (_time.time() - cached_fx['ts']) < 3600:
+        rate, dt = cached_fx['rate'], cached_fx['date']
+    else:
+        try:
+            r = requests.get(
+                "https://api.frankfurter.dev/v1/latest",
+                params={"from": from_currency, "to": to_currency},
+                timeout=(3, 6),
+            )
+            if r.status_code == 404:
+                return jsonify({"error": "Currency pair not supported."}), 404
+            r.raise_for_status()
+            data = r.json()
+            rate = (data.get("rates") or {}).get(to_currency)
+            if rate is None:
+                return jsonify({"error": "Rate not found."}), 404
+            dt = data.get("date", "")
+            _FX_CACHE[key] = {'ts': _time.time(), 'rate': rate, 'date': dt}
+        except Exception:
+            if cached_fx:
+                rate, dt = cached_fx['rate'], cached_fx['date']
+            else:
+                return jsonify({"error": "Currency service temporarily unavailable."}), 502
+    return jsonify({
+        "from": from_currency, "to": to_currency, "amount": amount,
+        "rate": rate, "converted": round(amount * rate, 4), "date": dt,
+    })
 
 @app.route("/get", methods=["POST"])
 def get_response():
@@ -608,7 +680,7 @@ def top_turnover():
 @app.route("/currency")
 def currency():
     try:
-        r = requests.get("https://api.frankfurter.app/latest?from=INR&to=USD,EUR,GBP,AED,SGD,JPY,CAD,AUD,CHF,CNY", timeout=8)
+        r = requests.get("https://api.frankfurter.dev/v1/latest?from=INR&to=USD,EUR,GBP,AED,SGD,JPY,CAD,AUD,CHF,CNY", timeout=(3, 7))
         r.raise_for_status()
         data = r.json()
         rates_from_inr = data.get("rates", {})
@@ -643,7 +715,8 @@ def metals():
     try:
         usd_inr = 84.0
         try:
-            fx = requests.get("https://api.frankfurter.app/latest?from=USD&to=INR", timeout=6)
+            fx = requests.get("https://api.frankfurter.dev/v1/latest?from=USD&to=INR", timeout=(3, 6))
+            fx.raise_for_status()
             usd_inr = fx.json()["rates"]["INR"]
         except Exception:
             pass
@@ -667,7 +740,7 @@ def metals():
         return jsonify({
             "gold": fetch_metal("GC=F", "Gold", "per 10g", 10),
             "silver": fetch_metal("SI=F", "Silver", "per kg", 1000),
-            "usd_inr": round(usd_inr, 4), "source": "MCX Futures via Yahoo Finance"
+            "usd_inr": round(usd_inr, 4), "source": "COMEX Futures (GC=F, SI=F) converted via ECB USD/INR"
         })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -676,59 +749,76 @@ def metals():
 def news():
     import xml.etree.ElementTree as ET
     import html as html_lib
+    from lxml import etree as lxml_etree
     from email.utils import parsedate_to_datetime
     from datetime import datetime, timezone, timedelta
     from concurrent.futures import ThreadPoolExecutor, as_completed
     cached_news = getattr(news, '_cache', None)
     if cached_news and (_time.time() - cached_news['ts']) < 600 and cached_news['data']:
         return jsonify(cached_news['data'])
+    # MoneyControl RSS feeds stopped updating in 2016/2024; Financial Express /market/feed/ redirects to HTML.
     FEEDS = [
-        ("https://economictimes.indiatimes.com/markets/stocks/rss.cms", "Economic Times", "#f97316"),
-        ("https://economictimes.indiatimes.com/markets/rss.cms", "Economic Times", "#f97316"),
-        ("https://www.moneycontrol.com/rss/MCtopnews.xml", "MoneyControl", "#ef4444"),
-        ("https://www.moneycontrol.com/rss/marketreports.xml", "MoneyControl", "#ef4444"),
-        ("https://www.moneycontrol.com/rss/latestnews.xml", "MoneyControl", "#ef4444"),
+        ("https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms", "Economic Times", "#f97316"),
+        ("https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms", "Economic Times", "#f97316"),
         ("https://www.livemint.com/rss/markets", "Mint", "#0ea5e9"),
         ("https://www.business-standard.com/rss/markets-106.rss", "Business Standard", "#8b5cf6"),
-        ("https://www.financialexpress.com/market/feed/", "Financial Express", "#10b981"),
+        ("https://www.thehindubusinessline.com/markets/feeder/default.rss", "BusinessLine", "#10b981"),
         ("https://feeds.feedburner.com/ndtvprofit-latest", "NDTV Profit", "#f59e0b"),
     ]
-    REJECT = ["ramadan","eid","bollywood","cricket","ipl","movie","weather","horoscope","celebrity","fashion","covid","vaccine","election"]
-    FINANCE = ["stock","share","market","nifty","sensex","bse","nse","rupee","rbi","sebi","ipo","fund","equity","invest","earning","profit","revenue","quarter","budget","economy","gdp","inflation","rate","bank","crore","lakh","billion","dividend","gold","silver","crude","forex"]
+    REJECT_RE = re.compile(
+        r'\b(?:ramadan|eid|bollywood|cricket|ipl|movie|movies|film|films|cinema|box\s+office|trailer|actor|actress|weather|horoscope|celebrity|fashion|covid|vaccine|election)\b',
+        re.IGNORECASE,
+    )
+    FINANCE_RE = re.compile(
+        r'\b(?:stock|stocks|share|shares|market|markets|nifty|sensex|bse|nse|rupee|rbi|sebi|ipo|fund|funds|equity|equities|invest|investing|investor|earnings|profit|profits|revenue|quarter|quarterly|budget|economy|economic|gdp|inflation|interest\s+rate|rate\s+cut|rate\s+hike|repo\s+rate|bank|banks|banking|crore|lakh|billion|dividend|gold|silver|crude|forex|bond|yield|tariff|fed)\b',
+        re.IGNORECASE,
+    )
     hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "Accept": "application/xml, text/xml, */*"}
     cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
     seen, all_articles = set(), []
+    def parse_xml_items(content):
+        try:
+            root = ET.fromstring(content)
+            ch = root.find("channel")
+            return ch.findall("item") if ch is not None else root.findall("item")
+        except ET.ParseError:
+            # Recover malformed RSS entities (e.g., stray '&' in Economic Times / Financial Express).
+            parser = lxml_etree.XMLParser(recover=True, resolve_entities=False, no_network=True)
+            root = lxml_etree.fromstring(content, parser=parser)
+            ch = root.find("channel")
+            return ch.findall("item") if ch is not None else root.findall("item")
     def fetch_feed(url, src, color):
         res = []
         try:
-            r = requests.get(url, headers=hdrs, timeout=9)
+            r = requests.get(url, headers=hdrs, timeout=(3, 8))
             if r.status_code != 200:
                 print(f"  ⚠ RSS {src} HTTP {r.status_code}: {url}")
                 return res
-            root = ET.fromstring(r.content)
-            ch = root.find("channel")
-            items = ch.findall("item") if ch is not None else root.findall("item")
+            items = parse_xml_items(r.content)
             for item in items:
-                title = html_lib.unescape(item.findtext("title","")).strip()
+                title = html_lib.unescape(item.findtext("title","") or "").strip()
                 if not title: continue
-                tl = title.lower()
-                if any(k in tl for k in REJECT): continue
-                if not any(k in tl for k in FINANCE): continue
-                pub_str = item.findtext("pubDate","")
+                if REJECT_RE.search(title): continue
+                if not FINANCE_RE.search(title): continue
+                pub_str = (item.findtext("pubDate","") or "").strip()
                 pub_dt = None
                 try:
                     pub_dt = parsedate_to_datetime(pub_str)
+                    if pub_dt.tzinfo is None:
+                        pub_dt = pub_dt.replace(tzinfo=timezone.utc)
                     if pub_dt < cutoff: continue
                 except Exception: pass
-                link = item.findtext("link","#").strip()
+                link = (item.findtext("link","#") or "#").strip()
                 if not link.startswith("http"):
-                    guid = item.findtext("guid","").strip()
+                    guid = (item.findtext("guid","") or "").strip()
                     if guid.startswith("http"): link = guid
+                if not link.startswith(("https://", "http://")):
+                    continue
                 res.append({"title": title, "source": src, "color": color, "link": link, "published": pub_str, "pub_dt": pub_dt})
         except Exception as exc:
             print(f"  ⚠ RSS {src} failed: {type(exc).__name__}: {url}")
         return res
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=6) as ex:
         try:
             for f in as_completed({ex.submit(fetch_feed, u, n, c): None for u,n,c in FEEDS}, timeout=16):
                 try: all_articles.extend(f.result())
@@ -830,18 +920,32 @@ def mf_list():
 
 @app.route("/mf_search")
 def mf_search():
-    return jsonify([])
+    q = (request.args.get("q") or "").strip().lower()
+    if not q:
+        return jsonify([])
+    cache = getattr(mf_list, '_cache', None)
+    if not cache:
+        resp = mf_list()
+        if isinstance(resp, tuple):
+            return jsonify([]), resp[1]
+        cache = getattr(mf_list, '_cache', None)
+    funds = (cache or {}).get('data', {}).get('funds', [])
+    words = q.split()
+    matches = [f for f in funds if all(w in f.get('name', '').lower() for w in words)]
+    return jsonify(matches[:30])
 
 @app.route("/mf_detail/<int:scheme_code>")
 def mf_detail(scheme_code):
     try:
-        r = requests.get(f"https://api.mfapi.in/mf/{scheme_code}", timeout=10)
+        r = requests.get(f"https://api.mfapi.in/mf/{scheme_code}", timeout=(3, 6))
+        if r.status_code == 404:
+            return jsonify({"error": "Mutual fund scheme not found."}), 404
         r.raise_for_status()
         data = r.json()
         meta = data.get("meta", {})
         nav_data = data.get("data", [])
         if not nav_data:
-            return jsonify({"error": "No NAV data found"}), 404
+            return jsonify({"error": "No NAV data found."}), 404
         def nav_on_date(days_ago):
             from datetime import datetime, timedelta
             target = datetime.now() - timedelta(days=days_ago)
@@ -849,7 +953,8 @@ def mf_detail(scheme_code):
                 try:
                     if datetime.strptime(entry["date"], "%d-%m-%Y") >= target:
                         return float(entry["nav"])
-                except: pass
+                except Exception:
+                    pass
             return None
         latest_nav = float(nav_data[0]["nav"])
         def calc_return(days):
@@ -862,8 +967,10 @@ def mf_detail(scheme_code):
             "navDate": nav_data[0]["date"], "return_1y": calc_return(365),
             "return_3y": calc_return(1095), "return_5y": calc_return(1825),
         })
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except requests.Timeout:
+        return jsonify({"error": "Mutual fund provider timed out. Please retry."}), 504
+    except Exception:
+        return jsonify({"error": "Could not fetch mutual fund details right now."}), 502
 
 # ── Deep Learning Forecasting & Academic Benchmark API ────────────────────────
 from engine import get_forecast_for_symbol, get_benchmark_results, simulate_forecast_whatif
@@ -953,6 +1060,8 @@ def _get_groq_client():
 
 
 def _md_to_html(text):
+    import html as _html
+    text = _html.escape(text or "")
     text = _re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', text)
     text = _re.sub(r'__(.+?)__', r'<strong>\1</strong>', text)
     text = _re.sub(r'\*(.+?)\*', r'<em>\1</em>', text)
@@ -971,10 +1080,13 @@ def _ask_groq(prompt):
                 {"role": "system", "content": GROQ_SYSTEM_PROMPT},
                 {"role": "user",   "content": prompt},
             ],
-            max_tokens=1024,
+            max_tokens=1536,
             temperature=0.7,
         )
-        return _md_to_html(chat.choices[0].message.content.strip())
+        raw = (chat.choices[0].message.content or "").strip()
+        if not raw:
+            return "Sorry, the AI returned an empty response. Please rephrase or try again."
+        return _md_to_html(raw)
     except Exception as e:
         err = str(e)
         print(f"⚠️ Groq error: {err}")
@@ -982,7 +1094,7 @@ def _ask_groq(prompt):
             return "⚠️ <strong>Groq rate limit reached.</strong><br>Please wait a moment and try again."
         if "401" in err or "invalid_api_key" in err.lower() or "GROQ_API_KEY not set" in err:
             return "❌ <strong>Invalid or missing Groq API key.</strong><br>Check your <code>.env</code> file."
-        return f"❌ AI error: {err}"
+        return "❌ AI service temporarily unavailable. Please try again."
 
 
 def _stock_context_for_ai(query):
@@ -1035,11 +1147,30 @@ def process_user_input(user_input):
         stock_ctx = ""
 
         # Check for predictive/forecast intent
-        is_forecast_query = any(w in u for w in [
-            'predict', 'forecast', 'outlook', 'trend', 'future', 'projection',
-            'should i buy', 'should i sell', 'target', 'bullish or bearish',
-            'will it go up', 'will it fall', 'prediction', 'xai', 'research model'
-        ])
+        is_forecast_query = (
+            any(w in u for w in [
+                'predict', 'forecast', 'outlook', 'trend', 'future', 'projection',
+                'should i buy', 'should i sell', 'target', 'bullish or bearish',
+                'will it go up', 'will it fall', 'go up', 'go down', 'prediction',
+                'xai', 'research model', 'next week', 'next month',
+            ])
+            or bool(_re.search(r'\bwill\b.*\b(?:rise|fall|drop|gain|rally|crash|go up|go down)\b', u))
+        )
+
+        # Deterministic calculator routing so chat matches calculator pages to the exact rupee.
+        if _re.search(r'\d', u):
+            if _re.search(r'\bemi\b|\bloan\b', u) and ('%' in u or 'percent' in u):
+                reply = emi_bot.respond(user_input)
+                if reply and not reply.startswith("I'm sorry"):
+                    return reply
+            if _re.search(r'\bsip\b|systematic investment', u) and ('%' in u or 'percent' in u or 'at ' in u):
+                reply = sip_bot.respond(user_input)
+                if reply and not reply.startswith("❌ Missing"):
+                    return reply
+            if _re.search(r'\bfd\b|fixed deposit', u) and ('%' in u or 'percent' in u):
+                reply = fd_calculator.respond(user_input)
+                if reply and not reply.startswith("I'm sorry"):
+                    return reply
 
         # Check for model architecture / academic novelty inquiries
         is_architecture_query = any(w in u for w in [

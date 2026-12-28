@@ -64,39 +64,63 @@ const FinTracker = (() => {
     }
 
     async function serverSave(holding) {
-        if (!_username) return;
-        await fetch('/api/portfolio/save', {
-            method: 'POST',
-            headers: {'Content-Type':'application/json'},
-            body: JSON.stringify({ username: _username, ...holding })
-        });
+        if (!_username) return false;
+        try {
+            const r = await fetch('/api/portfolio/save', {
+                method: 'POST',
+                headers: {'Content-Type':'application/json'},
+                body: JSON.stringify({ username: _username, ...holding })
+            });
+            if (!r.ok) {
+                const err = await r.json().catch(() => ({}));
+                toast(err.error || 'Could not save holding — reverted.', 'error');
+                return false;
+            }
+            return true;
+        } catch {
+            toast('Network error — could not save holding.', 'error');
+            return false;
+        }
     }
 
     async function serverDelete(symbol) {
-        if (!_username) return;
-        await fetch('/api/portfolio/delete', {
-            method: 'POST',
-            headers: {'Content-Type':'application/json'},
-            body: JSON.stringify({ username: _username, symbol })
-        });
+        if (!_username) return false;
+        try {
+            const r = await fetch('/api/portfolio/delete', {
+                method: 'POST',
+                headers: {'Content-Type':'application/json'},
+                body: JSON.stringify({ username: _username, symbol })
+            });
+            if (!r.ok) {
+                const err = await r.json().catch(() => ({}));
+                toast(err.error || 'Could not remove holding — reverted.', 'error');
+                return false;
+            }
+            return true;
+        } catch {
+            toast('Network error — could not remove holding.', 'error');
+            return false;
+        }
     }
 
-    // ── USD/INR exchange rate (cached for 10 min) ─────────────────────────────
+    // ── USD/INR exchange rate (same-origin cached endpoint) ───────────────────
     let _usdInr = null;
     let _usdInrTs = 0;
     async function getUsdInr() {
         const now = Date.now();
-        if (_usdInr && (now - _usdInrTs) < 600000) return _usdInr; // cache 10 min
+        if (_usdInr && (now - _usdInrTs) < 600000) return _usdInr;
         try {
-            const r = await fetch('https://api.frankfurter.app/latest?from=USD&to=INR');
-            const d = await r.json();
-            _usdInr = d.rates?.INR || 84.0;
-        } catch {
-            _usdInr = _usdInr || 84.0; // fallback
-        }
+            const r = await fetch('/currency_convert?from=USD&to=INR&amount=1');
+            if (r.ok) {
+                const d = await r.json();
+                if (d.rate && d.rate > 0) _usdInr = d.rate;
+            }
+        } catch {}
+        _usdInr = _usdInr || 84.0;
         _usdInrTs = now;
         return _usdInr;
     }
+    const escMsg = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     function toast(msg, type='success') {
         if (typeof window.showToast === 'function') {
             window.showToast(msg, type);
@@ -105,7 +129,7 @@ const FinTracker = (() => {
         const icons = { success: 'check-circle', error: 'exclamation-circle', info: 'info-circle', warning: 'exclamation-triangle' };
         const t=document.createElement('div');
         t.className=`pt-toast pt-toast-${type}`;
-        t.innerHTML=`<i class="fas fa-${icons[type]||'info-circle'}"></i><span>${msg}</span>`;
+        t.innerHTML=`<i class="fas fa-${icons[type]||'info-circle'}"></i><span>${escMsg(msg)}</span>`;
         document.body.appendChild(t);
         requestAnimationFrame(()=>t.classList.add('pt-toast-show'));
         setTimeout(()=>{t.classList.remove('pt-toast-show');setTimeout(()=>t.remove(),350);},2800);
@@ -114,19 +138,22 @@ const FinTracker = (() => {
     // ── Logo ──────────────────────────────────────────────────────────────────
     function mkLogo(name, logo, sz='36px', r='10px', sym='') {
         if (typeof window.renderStockSquircle === 'function') {
-            return window.renderStockSquircle(sym || name, name, sz, r);
+            return window.renderStockSquircle(sym || name, name, sz, r, logo || '');
         }
         const s = (sym || name || '').toUpperCase().trim();
         const clean = s.replace('.NS','').replace('.BO','');
-        const isUS = ['AAPL','MSFT','GOOGL','GOOG','AMZN','META','TSLA','NVDA','NFLX','AMD','INTC','JPM','BAC','V','MA','WMT','DIS'].includes(clean);
-        const parqetSym = s.endsWith('.NS') ? s : (isUS ? clean : clean + '.NS');
-        const src = logo || `https://assets.parqet.com/logos/symbol/${parqetSym}`;
-        const init = (name||clean||'??').split(' ').filter(Boolean).slice(0,2).map(w=>w[0]).join('').toUpperCase();
+        const isCrypto = /^[A-Z0-9]{2,10}-(USD|INR|EUR|GBP|JPY|USDT|BTC|ETH)$/.test(s);
+        const isUS = US.has(clean) || /^[A-Z]{1,5}-[A-Z]$/.test(s);
+        const parqetSym = s.endsWith('.NS') ? s : (s.endsWith('.BO') ? s.replace('.BO','.NS') : (isUS ? clean : clean + '.NS'));
+        const init = escMsg((name||clean||'??').split(' ').filter(Boolean).slice(0,2).map(w=>w[0]).join('').toUpperCase());
+        const fbStyle = `width:${sz};height:${sz};border-radius:${r};background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;font-weight:800;display:flex;align-items:center;justify-content:center;font-size:calc(${sz}*0.42);`;
+        if (isCrypto && !logo) return `<div style="position:relative;width:${sz};height:${sz};"><div class="pt-logo-fb" style="${fbStyle}">${init}</div></div>`;
+        const src = escMsg(logo || `https://assets.parqet.com/logos/symbol/${parqetSym}`);
         const id='i'+Math.random().toString(36).slice(2,8), fb='f'+Math.random().toString(36).slice(2,8);
         return `<div style="position:relative;width:${sz};height:${sz};">
             <img src="${src}" id="${id}" style="width:${sz};height:${sz};border-radius:${r};object-fit:contain;background:#fff;border:1px solid #e2e8f0;padding:3px;display:block;box-shadow:0 1px 4px rgba(0,0,0,0.05);"
                 onerror="var e=document.getElementById('${id}'),f=document.getElementById('${fb}');if(e)e.style.display='none';if(f)f.style.display='flex';">
-            <div id="${fb}" class="pt-logo-fb" style="width:${sz};height:${sz};border-radius:${r};background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;font-weight:800;display:none;align-items:center;justify-content:center;font-size:calc(${sz}*0.42);">${init}</div>
+            <div id="${fb}" class="pt-logo-fb" style="${fbStyle}display:none;">${init}</div>
         </div>`;
     }
 
@@ -235,7 +262,7 @@ const FinTracker = (() => {
         const badge = document.getElementById('pt-user-badge');
         if (badge) {
             if (_username) {
-                badge.innerHTML = `<i class="fas fa-user-circle"></i> ${_username} <button class="pt-switch-btn" onclick="FinTracker.switchUser()" title="Switch user"><i class="fas fa-exchange-alt"></i></button>`;
+                badge.innerHTML = `<i class="fas fa-user-circle"></i> ${escMsg(_username)} <button class="pt-switch-btn" onclick="FinTracker.switchUser()" title="Switch user"><i class="fas fa-exchange-alt"></i></button>`;
                 badge.style.display = 'flex';
             } else {
                 badge.style.display = 'none';
@@ -313,20 +340,21 @@ const FinTracker = (() => {
         const avg=parseFloat(document.getElementById('pt-modal-avg').value);
         const err=document.getElementById('pt-modal-err');
         if(!rawSym){err.textContent='Please enter a stock symbol.';return;}
-        if(!qty||qty<=0){err.textContent='Enter a valid quantity.';return;}
-        if(!avg||avg<=0){err.textContent='Enter a valid average buy price.';return;}
+        if(!Number.isFinite(qty)||qty<=0||qty>1e12){err.textContent='Enter a valid positive quantity.';return;}
+        if(!Number.isFinite(avg)||avg<=0||avg>1e12){err.textContent='Enter a valid positive average buy price.';return;}
 
         const sym = _editMode ? _portfolioCache.find(h=>display(h.symbol)===rawSym||h.symbol===rawSym)?.symbol || resolve(rawSym) : resolve(rawSym);
         const port = _portfolioCache;
+        const prev = port.map(item => ({...item}));
         const idx = port.findIndex(h=>h.symbol===sym);
-        let finalQty = qty, finalAvg = avg, addedAt = Date.now();
+        let finalQty = qty, finalAvg = avg, addedAt = Date.now(), msg = '';
 
         if(_editMode && idx>=0){
             // Edit mode: directly replace qty and avg
             const o=port[idx];
             addedAt = o.addedAt || Date.now();
             _portfolioCache[idx] = {...o, qty:finalQty, avg:finalAvg};
-            toast(`${display(sym)} updated ✏️`);
+            msg = `${display(sym)} updated`;
         } else if(!_editMode && idx>=0){
             // Add mode on existing: merge (recalculate avg)
             const o=port[idx]; const tq=o.qty+qty;
@@ -334,24 +362,27 @@ const FinTracker = (() => {
             finalAvg = parseFloat(((o.qty*o.avg+qty*avg)/tq).toFixed(4));
             addedAt  = o.addedAt || Date.now();
             _portfolioCache[idx] = {...o, qty:finalQty, avg:finalAvg};
-            toast(`${display(sym)} updated — avg price recalculated`);
+            msg = `${display(sym)} updated — avg price recalculated`;
         } else {
             _portfolioCache.push({symbol:sym, qty:finalQty, avg:finalAvg, addedAt});
-            toast(`${display(sym)} added to portfolio 📈`);
+            msg = `${display(sym)} added to portfolio`;
         }
 
         closeModal();
         renderPortfolio();
-        // Persist to server
-        await serverSave({symbol:sym, qty:finalQty, avg:finalAvg, added_at:addedAt});
+        const ok = await serverSave({symbol:sym, qty:finalQty, avg:finalAvg, added_at:addedAt});
+        if (ok) toast(msg);
+        else { _portfolioCache = prev; renderPortfolio(); }
     }
 
     async function removeHolding(sym) {
         if(!confirm(`Remove ${display(sym)} from your portfolio?`))return;
+        const prev = _portfolioCache.map(item => ({...item}));
         _portfolioCache = _portfolioCache.filter(h=>h.symbol!==sym);
-        toast(`${display(sym)} removed`,'info');
         renderPortfolio();
-        await serverDelete(sym);
+        const ok = await serverDelete(sym);
+        if (ok) toast(`${display(sym)} removed`,'info');
+        else { _portfolioCache = prev; renderPortfolio(); }
     }
 
     async function renderPortfolio() {
@@ -374,7 +405,7 @@ const FinTracker = (() => {
             content.innerHTML=`<div class="pt-empty">
                 <div class="pt-empty-icon"><i class="fas fa-chart-pie"></i></div>
                 <div class="pt-empty-title">Your portfolio is empty</div>
-                <div class="pt-empty-sub">Click <strong>+ Add Holding</strong> to start tracking your investments.</div>
+                <div class="pt-empty-sub">Tap <strong>+</strong> above to add a holding${localStorageMode ? ' (saved on this device)' : ''}.</div>
             </div>`; return;
         }
 
@@ -411,8 +442,8 @@ const FinTracker = (() => {
                 <div class="pt-holding-top">
                     <div class="pt-holding-logo-wrap">${mkLogo(name,p?.logo,'42px','12px',h.symbol)}</div>
                     <div class="pt-holding-info">
-                        <div class="pt-holding-sym">${display(h.symbol)}</div>
-                        <div class="pt-holding-name">${name}</div>
+                        <div class="pt-holding-sym">${escMsg(display(h.symbol))}</div>
+                        <div class="pt-holding-name">${escMsg(name)}</div>
                     </div>
                     <div class="pt-holding-price-wrap">
                         <div class="pt-holding-ltp ${ltp!=null?(ltpUp?'pt-up':'pt-down'):''}">${ltp!=null?curr+fmtN(ltp):'—'}</div>

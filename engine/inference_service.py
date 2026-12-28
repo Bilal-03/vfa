@@ -136,6 +136,8 @@ def get_forecast_for_symbol(symbol):
                 "interpretation": "Input removal sensitivity, not causal attribution",
             },
         }
+    except ModuleNotFoundError:
+        return {"status": "unavailable", "symbol": sym, "error": "Forecasting runtime unavailable in this environment."}
     except Exception as e:
         return {"status": "unavailable", "symbol": sym, "error": str(e)}
 
@@ -205,5 +207,7 @@ def simulate_forecast_whatif(symbol, simulated_polarity, headline_age_hours=2):
             },
             "interpretation": "Hypothetical sentiment probabilities through the trained model; not an observed headline or causal effect.",
         }
+    except ModuleNotFoundError:
+        return {"status": "unavailable", "simulation": True, "error": "Forecasting runtime unavailable in this environment."}
     except Exception as e:
         return {"status": "unavailable", "simulation": True, "error": str(e)}

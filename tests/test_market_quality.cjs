@@ -24,3 +24,28 @@ test('desktop template no longer references undefined renderMFResults',()=>{
  assert.ok(!html.includes('renderMFResults('));
  assert.match(html,/runMFSearch\(\)/);
 });
+test('analyst card attributes Finnhub cleanly without trailing middot',()=>{
+ const html=api.renderAnalyst({
+   consensus:'Buy', total:51, strong_buy:20, buy:15, hold:10, sell:4, strong_sell:2,
+   _source:'Finnhub',
+   data_quality:{fields:{consensus:{source:'Finnhub'}}}
+ },'$',250);
+ assert.match(html,/Finnhub/);
+ assert.ok(!html.includes('Yahoo Finance analyst data'));
+ assert.ok(!html.includes('yfinance recommendation'));
+ assert.ok(!/·\s*<\/div>/.test(html));
+});
+test('shared glossary and template hygiene checks pass',()=>{
+ const glossary=JSON.parse(fs.readFileSync('static/glossary.json','utf8'));
+ assert.equal(glossary.length,76);
+ const desk=fs.readFileSync('templates/chat_enhanced.html','utf8');
+ const mob=fs.readFileSync('templates/chat_mobile.html','utf8');
+ assert.ok(!mob.includes('100+ beginner-friendly'));
+ assert.ok(!desk.includes("replace(/'/g,\"\\'\")"));
+ assert.ok(!mob.includes("replace(/'/g,\"\\\\'\")"));
+ assert.ok(!desk.includes('font-awesome/5.15.4'));
+ assert.ok(fs.existsSync('static/stocks_master.js'));
+ const dashJs=fs.readFileSync('static/stock_dashboard.js','utf8');
+ assert.ok(dashJs.includes("profile.sector !== 'N/A'"));
+ assert.ok(dashJs.includes('safeUrl'));
+});

@@ -63,11 +63,21 @@ def si_news():
     if not sym: return jsonify({"error":"Missing symbol"}),400
     return jsonify(ss.get_news(sym))
 
+def _is_prod():
+    import os
+    return os.environ.get("FLASK_ENV") == "production" or os.environ.get("RENDER") == "true"
+
 @stock_bp.route("/si/cache/stats")
-def si_cache_stats(): return jsonify(ss.cache_stats())
+def si_cache_stats():
+    if _is_prod():
+        return jsonify({"error": "Not found"}), 404
+    return jsonify(ss.cache_stats())
 
 @stock_bp.route("/si/cache/clear")
-def si_cache_clear(): return jsonify({"status":"ok",**ss.clear_cache(_sym())})
+def si_cache_clear():
+    if _is_prod():
+        return jsonify({"error": "Not found"}), 404
+    return jsonify({"status":"ok",**ss.clear_cache(_sym())})
 
 # Read-only analytics. POST accepts holdings without persisting or logging them.
 import insights_service as insights

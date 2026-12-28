@@ -7,12 +7,15 @@ const StockDashboard = (() => {
     let _symbol = '';
     let _refreshTimer = null;
     let _chart = null;
+    let _chartRO = null;
     let _currentTF = '3M';
     let _metricQuality = {};
     let _chartType = 'area'; // 'area' or 'candle'
 
     const $id = id => document.getElementById(id);
     const newsEsc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const safeUrl = url => /^https?:\/\//i.test(String(url || '').trim()) ? String(url).trim() : '';
+    const isCryptoPair = sym => /^[A-Z0-9]{2,10}-(USD|INR|EUR|GBP|JPY|USDT|BTC|ETH)$/.test(String(sym || '').toUpperCase().trim());
     const fmt = (v, d=2) => v == null ? '—' : parseFloat(v).toLocaleString('en-IN', {minimumFractionDigits:d, maximumFractionDigits:d});
     const fmtPct = v => v == null ? '—' : (v>=0?'+':'') + parseFloat(v).toFixed(2) + '%';
     const fmtLarge = (v, currency='INR') => {
@@ -27,13 +30,20 @@ const StockDashboard = (() => {
         return sign + '₹' + fmt(n);
     };
     const pctOf = v => v == null ? '—' : (parseFloat(v)*100).toFixed(2) + '%';
-    const fmtVol = v => {
+    const fmtVol = (v, currency='INR') => {
         if (v == null) return '—';
-        const n = parseInt(v);
+        const n = Number(v);
+        if (!Number.isFinite(n)) return '—';
+        if (currency === 'USD') {
+            if (n >= 1e9) return (n/1e9).toFixed(2)+'B';
+            if (n >= 1e6) return (n/1e6).toFixed(2)+'M';
+            if (n >= 1e3) return (n/1e3).toFixed(1)+'K';
+            return Math.round(n).toString();
+        }
         if (n >= 1e7) return (n/1e7).toFixed(2)+'Cr';
         if (n >= 1e5) return (n/1e5).toFixed(2)+'L';
         if (n >= 1e3) return (n/1e3).toFixed(1)+'K';
-        return n.toString();
+        return Math.round(n).toString();
     };
     const isReviewRestricted = () => false;
 
@@ -137,22 +147,29 @@ const StockDashboard = (() => {
         if (!d) return;
 
         const up  = (quote.change || 0) >= 0;
-        const sym = (profile.currency === 'USD') ? '$' : '₹';
+        const ccy = (quote.currency || profile.currency) === 'USD' ? 'USD' : 'INR';
+        const sym = ccy === 'USD' ? '$' : '₹';
 
-        // Logo: Multi-tier fallback (Parqet -> Google Favicon 128px -> DuckDuckGo -> Pastel Gradient Avatar)
+        // Logo: pass Finnhub/profile logo through; skip Parqet for crypto pairs to prevent 404 console errors.
+        const directLogo = isCryptoPair(_symbol) ? '' : (profile.logo || '');
         const logoHtml = (typeof window.renderStockSquircle === 'function')
-            ? window.renderStockSquircle(_symbol, profile.name, '54px', '14px')
+            ? window.renderStockSquircle(_symbol, profile.name, '54px', '14px', directLogo)
             : (function() {
                 const s = (_symbol || '').toUpperCase().trim();
-                const isUS = _US_TICKERS.has(s) || /^[A-Z0-9]{2,10}-(USD|INR|EUR|GBP|JPY|USDT|BTC|ETH)$/.test(s) || /^[A-Z]{1,5}-[A-Z]$/.test(s);
+                const isUS = _US_TICKERS.has(s) || isCryptoPair(s) || /^[A-Z]{1,5}-[A-Z]$/.test(s);
                 const parqetSym = s.endsWith('.NS') ? s : (s.endsWith('.BO') ? s.replace('.BO', '.NS') : (isUS ? s : s + '.NS'));
-                const src = profile.logo || `https://assets.parqet.com/logos/symbol/${parqetSym}`;
+                const src = isCryptoPair(s) ? '' : (profile.logo || `https://assets.parqet.com/logos/symbol/${parqetSym}`);
                 const dom = profile.logo_domain || '';
                 const gFavicon = dom ? `https://www.google.com/s2/favicons?domain=${dom}&sz=128` : '';
                 const ddgFavicon = dom ? `https://icons.duckduckgo.com/ip3/${dom}.ico` : '';
                 const uid = 'si_lg_' + Date.now();
                 const fbId = 'si_fb_' + Date.now();
                 const init = (profile.name || s).split(' ').filter(Boolean).slice(0, 2).map(w=>w[0]).join('').toUpperCase() || s.slice(0,2);
+                if (!src) {
+                    return `<div style="position:relative;width:54px;height:54px;flex-shrink:0;">
+                        <div class="si-logo-fb" id="${fbId}" style="display:flex;width:54px;height:54px;border-radius:14px;background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;font-weight:800;font-size:20px;align-items:center;justify-content:center;">${newsEsc(init)}</div>
+                    </div>`;
+                }
                 let err = ``;
                 if (gFavicon) {
                     err = `this.onerror=function(){this.onerror=function(){this.style.display='none';document.getElementById('${fbId}').style.display='flex';};this.src='${ddgFavicon}';};this.src='${gFavicon}';`;
@@ -160,10 +177,10 @@ const StockDashboard = (() => {
                     err = `this.style.display='none';document.getElementById('${fbId}').style.display='flex';`;
                 }
                 return `<div style="position:relative;width:54px;height:54px;flex-shrink:0;">
-                    <img src="${src}" id="${uid}" class="si-logo"
+                    <img src="${newsEsc(src)}" id="${uid}" class="si-logo"
                          style="width:54px;height:54px;border-radius:14px;object-fit:contain;background:#fff;border:1px solid #e2e8f0;padding:5px;display:block;box-shadow:0 2px 8px rgba(0,0,0,0.06);"
                          onerror="${err}">
-                    <div class="si-logo-fb" id="${fbId}" style="display:none;width:54px;height:54px;border-radius:14px;background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;font-weight:800;font-size:20px;align-items:center;justify-content:center;">${init}</div>
+                    <div class="si-logo-fb" id="${fbId}" style="display:none;width:54px;height:54px;border-radius:14px;background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;font-weight:800;font-size:20px;align-items:center;justify-content:center;">${newsEsc(init)}</div>
                 </div>`;
             })();
 
@@ -178,8 +195,8 @@ const StockDashboard = (() => {
                 <div class="si-company-name">${newsEsc(profile.name || _symbol)}</div>
                 ${qualityNote(profile.data_quality?.fields?.name)}
                 <div class="si-badges">
-                    <span class="si-badge">${_symbol}</span>
-                    ${profile.sector ? `<span class="si-badge">${profile.sector}</span>` : ''}
+                    <span class="si-badge">${newsEsc(_symbol)}</span>
+                    ${profile.sector && profile.sector !== 'N/A' ? `<span class="si-badge">${newsEsc(profile.sector)}</span>` : ''}
                 </div>
             </div>
             <div class="si-price-block">
@@ -209,8 +226,8 @@ const StockDashboard = (() => {
             ${qi('Prev Close', sym+fmt(quote.prev_close))}
             ${qi('Day High',   sym+fmt(quote.high), 'si-up')}
             ${qi('Day Low',    sym+fmt(quote.low),  'si-down')}
-            ${qi('Volume',     fmtVol(quote.volume))}
-            ${qi(quote.data_quality?.fields?.avg_volume?.calculation ? '20-session Avg Volume' : 'Avg Volume', fmtVol(quote.avg_volume), '', quote.data_quality?.fields?.avg_volume)}
+            ${qi('Volume',     fmtVol(quote.volume, ccy))}
+            ${qi(quote.data_quality?.fields?.avg_volume?.calculation ? '20-session Avg Volume' : 'Avg Volume', fmtVol(quote.avg_volume, ccy), '', quote.data_quality?.fields?.avg_volume)}
         </div>
 
         <!-- ── PRICE CHART ── -->
@@ -269,13 +286,13 @@ const StockDashboard = (() => {
         <!-- ── COMPANY ABOUT ── -->
         ${profile.description ? `
         <div class="si-card">
-            <div class="si-card-title"><i class="fas fa-building"></i> About ${profile.name||_symbol}</div>
-            <p class="si-about-text">${profile.description}</p>
+            <div class="si-card-title"><i class="fas fa-building"></i> About ${newsEsc(profile.name||_symbol)}</div>
+            <p class="si-about-text">${newsEsc(profile.description)}</p>
             <div class="si-about-grid">
-                ${profile.industry  ? `<div class="si-about-item"><span>Industry</span><strong>${profile.industry}</strong></div>` : ''}
-                ${profile.country   ? `<div class="si-about-item"><span>Country</span><strong>${profile.country}</strong></div>` : ''}
-                ${profile.employees ? `<div class="si-about-item"><span>Employees</span><strong>${parseInt(profile.employees).toLocaleString('en-IN')}</strong></div>` : ''}
-                ${profile.web_url   ? `<div class="si-about-item"><span>Website</span><a href="${profile.web_url}" target="_blank" class="si-link">${profile.web_url.replace(/https?:\/\//,'')}</a></div>` : ''}
+                ${profile.industry && profile.industry !== 'N/A' ? `<div class="si-about-item"><span>Industry</span><strong>${newsEsc(profile.industry)}</strong></div>` : ''}
+                ${profile.country && profile.country !== 'N/A' ? `<div class="si-about-item"><span>Country</span><strong>${newsEsc(profile.country)}</strong></div>` : ''}
+                ${profile.employees ? `<div class="si-about-item"><span>Employees</span><strong>${parseInt(profile.employees).toLocaleString(ccy === 'USD' ? 'en-US' : 'en-IN')}</strong></div>` : ''}
+                ${safeUrl(profile.web_url) ? `<div class="si-about-item"><span>Website</span><a href="${newsEsc(safeUrl(profile.web_url))}" target="_blank" rel="noopener noreferrer" class="si-link">${newsEsc(safeUrl(profile.web_url).replace(/^https?:\/\//,''))}</a></div>` : ''}
             </div>
         </div>` : ''}
         `;
@@ -384,6 +401,8 @@ const StockDashboard = (() => {
             </div>
         </div>` : '';
 
+        const srcLabel = a._source || a.data_quality?.fields?.consensus?.source || 'Yahoo Finance';
+        const qNote = qualityNote(a.data_quality?.fields?.consensus);
         return `
         <!-- Consensus + Gauge row -->
         <div class="si-analyst-top">
@@ -400,14 +419,14 @@ const StockDashboard = (() => {
                     <!-- Needle dot -->
                     <circle cx="60" cy="10" r="4" fill="${gaugeColor}" opacity="0.3"/>
                 </svg>
-                <div class="si-gauge-label">${consensus}</div>
-                <div class="si-gauge-sub">${analystCount > 0 ? analystCount + ' analysts' : total > 0 ? total + ' ratings' : 'yfinance data'}</div>
+                <div class="si-gauge-label">${newsEsc(consensus)}</div>
+                <div class="si-gauge-sub">${analystCount > 0 ? analystCount + ' analysts' : total > 0 ? total + ' ratings' : newsEsc(srcLabel + ' data')}</div>
             </div>
             <!-- Right: Rating bars -->
             <div class="si-reco-section">
                 ${total > 0 ? barsHtml : `<div class="si-no-ratings">
                     <i class="fas fa-info-circle"></i>
-                    <span>Consensus based on yfinance recommendation key. Detailed breakdown unavailable for this stock.</span>
+                    <span>Consensus based on ${newsEsc(srcLabel)} recommendation key. Detailed breakdown unavailable for this stock.</span>
                 </div>`}
             </div>
         </div>
@@ -418,7 +437,7 @@ const StockDashboard = (() => {
         <!-- Source note -->
         <div class="si-analyst-src">
             <i class="fas fa-circle-info"></i>
-            Yahoo Finance analyst data · ${qualityNote(a.data_quality?.fields?.consensus)}
+            ${newsEsc(srcLabel)} analyst data${qNote ? ' · ' + qNote : ''}
         </div>`;
     }
 
@@ -431,6 +450,7 @@ const StockDashboard = (() => {
         fetch(`/si/candle?symbol=${encodeURIComponent(symbol)}&timeframe=${tf}`)
             .then(r => r.json())
             .then(data => {
+                if (symbol !== _symbol || tf !== _currentTF || c !== $id('si-chart-container')) return;
                 if (data.error || !data.candles?.length) {
                     c.innerHTML = '<div class="si-chart-empty">Chart data unavailable for this timeframe.</div>';
                     return;
@@ -439,7 +459,7 @@ const StockDashboard = (() => {
                 const note = $id('si-chart-quality');
                 if (note) note.innerHTML = qualityNote(data.data_quality?.fields?.candles);
             })
-            .catch(() => { c.innerHTML = '<div class="si-chart-empty">Failed to load chart.</div>'; });
+            .catch(() => { if (symbol === _symbol && tf === _currentTF) c.innerHTML = '<div class="si-chart-empty">Failed to load chart.</div>'; });
     }
 
     function buildChart(container, candles, tf) {
@@ -559,11 +579,14 @@ const StockDashboard = (() => {
 
             _chart.timeScale().fitContent();
 
-            // Responsive resize
-            const ro = new ResizeObserver(entries => {
-                if (_chart && entries[0]) _chart.applyOptions({ width: entries[0].contentRect.width });
-            });
-            ro.observe(container);
+            // Responsive resize (disconnect prior observer to avoid leaks across switches)
+            if (_chartRO) { try { _chartRO.disconnect(); } catch(e){} _chartRO = null; }
+            if (typeof ResizeObserver !== 'undefined') {
+                _chartRO = new ResizeObserver(entries => {
+                    if (_chart && entries[0]) _chart.applyOptions({ width: entries[0].contentRect.width });
+                });
+                _chartRO.observe(container);
+            }
 
         } catch (err) {
             console.error('Chart build error:', err);
@@ -662,6 +685,7 @@ const StockDashboard = (() => {
 
     function stopAutoRefresh() {
         if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }
+        if (_chartRO) { try { _chartRO.disconnect(); } catch(e){} _chartRO = null; }
         if (_chart) { try { _chart.remove(); } catch(e){} _chart = null; }
     }
 

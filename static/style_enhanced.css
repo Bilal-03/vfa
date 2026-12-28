@@ -1,5 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:ital,wght@0,300;0,400;0,500;0,600;0,700;0,800;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap');
-
 /* ── RESET & CSS VARIABLES ────────────────────────────────────────────── */
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -252,7 +250,7 @@ body::before {
 /* ── FORMS CONTAINER ──────────────────────────────────────────────────── */
 .forms-container {
   background: var(--bg);
-  padding: 36px;
+  padding: 36px 36px 260px;
   height: 100%;
   overflow-y: auto;
   display: flex;
@@ -268,8 +266,11 @@ body::before {
   width: 100%;
   max-width: 600px;
   box-shadow: var(--shadow-md);
-  animation: formSlideUp 0.4s var(--ease-spring) both;
+  overflow: visible;
+  position: relative;
+  animation: formSlideUp 0.2s ease both;
 }
+#stockForm { overflow: visible; z-index: 20; }
 
 @keyframes formSlideUp {
   from { opacity: 0; transform: translateY(24px) scale(0.98); }
@@ -1133,7 +1134,6 @@ select.form-control option {
     padding: 16px 18px;
     cursor: pointer;
     transition: all 0.2s ease;
-    animation: fadeSlideIn 0.3s ease both;
 }
 
 .news-card:hover {
@@ -1492,7 +1492,6 @@ select.form-control option {
     border-radius: 20px;
     padding: 22px;
     border: 1.5px solid;
-    animation: fadeSlideIn 0.4s ease both;
 }
 
 .metal-gold   { background: linear-gradient(150deg,#fffbeb,#fef9c3); border-color: #fde68a; }
@@ -2171,7 +2170,6 @@ select.form-control option {
     border-radius: 14px;
     padding: 15px 18px;
     transition: all 0.2s ease;
-    animation: fadeSlideIn 0.3s ease both;
     border-left: 3px solid var(--src-color, #3b82f6);
 }
 

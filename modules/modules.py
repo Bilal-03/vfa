@@ -12,7 +12,7 @@ import re
 # ---------------------------------------------------------------------------
 
 EMI_PHRASES = [
-    "tell me the emi", "tell me my emi", "tell the emi", "EMI for", "emi for",
+    "tell me the emi", "tell me my emi", "tell the emi", "EMI for", "emi for", "emi of", "emi on", "loan of",
     "calculate my emi", "calculate the emi", "calculate emi", "emi calculation",
     "give me the emi", "calculate my loan", "calculate monthly payment",
     "calculate loan installment", "loan emi", "what will be my emi",
@@ -47,7 +47,7 @@ EMI_PHRASES = [
 ]
 
 FD_PHRASES = [
-    "Calculate my FD maturity.", "Calculate my FD", "Calculate FD",
+    "Calculate my FD maturity.", "Calculate my FD", "Calculate FD", "fd of", "fd for", "fixed deposit of", "fixed deposit for",
     "Calculate Fixed Deposit", "calculate the fixed deposit",
     "calculate my fixed deposit return", "calculate my fixed deposit",
     "calculate returns on fd", "tell me the fixed deposit",
@@ -156,6 +156,12 @@ class Chatterbot:
             if m:
                 principal = parse_amount(m.group(1))
 
+        # Pattern 4: plain large number fallback (>=4 digits)
+        if principal is None:
+            m = re.search(r'\b(\d{4,}(?:[,\d]*)?)\b', text)
+            if m:
+                principal = parse_amount(m.group(1))
+
         # Interest rate
         m = re.search(r"(\d+(?:\.\d+)?)(?:%|\s*%|\s*percent)", text, re.IGNORECASE)
         if m:
@@ -257,6 +263,12 @@ class FDCalculatorBot:
             m = re.search(
                 r'(\d+(?:[,\d]*)?(?:\.\d+)?)\s*(?:rs\.?|rupee|rupees|inr)\b',
                 text, re.IGNORECASE)
+            if m:
+                principal = parse_amount(m.group(1))
+
+        # Pattern 4: plain large number fallback (>=4 digits)
+        if principal is None:
+            m = re.search(r'\b(\d{4,}(?:[,\d]*)?)\b', text)
             if m:
                 principal = parse_amount(m.group(1))
 
